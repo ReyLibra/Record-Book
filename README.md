@@ -10,23 +10,26 @@ Built with Python and PySide6 (Qt) on game data from [Project Amber](https://gi.
 
 ### Database
 - **Characters**, **Weapons** and **Artifacts**: browse, filter and search everything in the game, with full kits, stats by level, refinements and set bonuses.
-- Search understands shorthand (`HT`, `Kazu`, `PJWS`, `Childe`).
-- Optional unreleased content, and a choice of Traveler.
+- **Characters list view**: every character's constellation, talents, weapon with refinement, and artifacts in rows you can edit in place, with a **Has build** filter.
+- **Constellations count**: C3 and C5 add their +3 to the right talent everywhere talents show, highlighted.
+- Search understands shorthand (`HT`, `Kazu`, `PJWS`, `Childe`) and signature weapons (`nefer sig`, `venti signature`), in every picker across the app.
+- Optional unreleased characters, weapons and artifacts, tagged UNRELEASED, with a rough English translation where the text isn't in English yet. You can also choose your Traveler.
 
 ### DPS log
 - **DPS Log**: your logged characters in one column per element, ranked by their best DPS. Click one to open their log.
-- **Character log**: every run with its date, mode, team (weapons, artifact sets, talents, constellations), total damage and the DPS it works out to. Each mode's highest run is marked. Three modes are tracked:
+- **Character log**: every run with its date, mode, team (weapons, artifact sets, talents, constellations), total damage and the DPS it works out to. Each mode's highest run is marked, and runs sort by best, date or highest damage. Three modes are tracked:
   - **Spiral Abyss**: 90 seconds, with energy at the start
   - **Stygian Fearless**: 120 seconds, no energy at the start
   - **Stygian Dire**: 120 seconds, no energy at the start
 
 ### Tools
-- **Home**: your top DPS per element, the supports you use most, the current banners, your top To-Do goals and the endgame timers.
+- **Home**: your top DPS per element, the supports you use most, the current banners, your top To-Do goals (today's open domains first) and the endgame timers, tagged ENDING SOON in the last 7 days.
 - **Buff/Shred List**: every buff and resistance shred in the game, with totals, filters and the conditions behind each one.
 - **Tier List Maker**: drag characters, weapons and artifacts into tiers.
 - **To Do List**: plan character and weapon levels and talents.
   - Every goal lists the materials it still needs.
-  - Enter what you own; it goes to your goals in priority order, and leftovers are crafted up a tier.
+  - Enter what you own, in the summary or the full inventory. Materials go to your goals in priority order, one goal at a time, and leftovers are crafted up a tier.
+  - Pause a goal to set its materials aside. When a goal is done, remove it and optionally subtract what it used.
   - Shows the domains open today and lets you keep notes with pictures.
 - **End Game**: Spiral Abyss floors 9–12, Stygian Onslaught bosses with a TLDR for each, and Imaginarium Theater seasons, with live timers for your server.
 
@@ -68,13 +71,15 @@ Everything stays on your computer, in the app's folder:
 | `record_book.db` | your characters, builds, runs, To Do goals, notes, tier lists and settings |
 | `.cache/` | downloaded game data and pictures (downloaded again if deleted) |
 | `crash.log` | a trace of what happened before a crash, for bug reports |
+| `record_book.backup-before-talents.db` | a copy taken before 1.2.1 converted saved talents to base levels (safe to delete once you're happy) |
 
 Back up `record_book.db` to keep your logs. It's ignored by git.
 
 ## Data sources
 
 - [Project Amber (gi.yatta.moe)](https://gi.yatta.moe): characters, weapons, artifacts, materials, domains and bosses.
-- [Lunaris](https://lunaris.moe): Spiral Abyss, Stygian Onslaught and Imaginarium Theater line-ups.
+- [Lunaris](https://lunaris.moe): Spiral Abyss, Stygian Onslaught and Imaginarium Theater line-ups, and unreleased artifact sets.
+- Google Translate: rough English for unreleased text that isn't in English yet.
 - [stygian.moe](https://stygian.moe): the Stygian Onslaught boss TLDRs.
 - [Genshin Impact Wiki](https://genshin-impact.fandom.com): banner art.
 
