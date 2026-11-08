@@ -18,10 +18,11 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 import gamedata
-from search import matches
+from search import matches, signature_query
 from widgets import ImageTile, card_pixmap
 
 DIM = QColor(0, 0, 0, 150)  # how dark the app gets behind a popup
@@ -130,12 +131,15 @@ def confirm(parent, title, text, yes="Yes", no="Cancel"):
 
 
 class _IconList(QListWidget):
-    """A list of game items with icons that load in the background."""
+    """A list of game items with icons that load in the background. weapons: its items are weapons (data: the
+    weapon id), so a search can also ask for a character's signature ("chiori sig")."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, weapons=False):
         super().__init__(parent)
         self.setIconSize(QSize(48, 48))
         self.setUniformItemSizes(True)
+        self.weapons = weapons
+        self.keep_checked = False  # (a pick of several: its ticked items are always listed)
 
     def add(self, text, icon_url, data, tooltip="", rarity=0, name=None):
         """rarity puts the icon on Prydwen's rarity-colored card background; name is what the
@@ -155,14 +159,25 @@ class _IconList(QListWidget):
         return item
 
     def filter(self, text):
-        """Show items matching the search, shorthand included ("VV", "TotM", "Childe")."""
+        """Show items matching the search, shorthand included ("VV", "TotM", "Childe"), and for weapons
+        signatures ("Nefer sig", "HT signature", "sig" on its own: every signature weapon)."""
+        who = signature_query(text) if self.weapons else None
         first = None
         for i in range(self.count()):
             item = self.item(i)
-            hidden = not matches(text, item.data(NAME_ROLE))
-            item.setHidden(hidden)
-            if not hidden and first is None:
+            if who is None:
+                hidden = not matches(text, item.data(NAME_ROLE))
+            else:
+                owners = gamedata.SIGNATURES.get(item.data(Qt.UserRole)) or []
+                hidden = not owners or bool(who) and not any(matches(who, name) for name in owners)
+            if self.keep_checked:  # ticked items stay listed in every search (and alone with nothing typed)
+                ticked = item.checkState() == Qt.Checked
+                hidden = not ticked and (hidden or not text.strip())
+                if not hidden and not ticked and first is None:
+                    first = item  # (Enter picks the top match, not one already ticked)
+            elif not hidden and first is None:
                 first = item
+            item.setHidden(hidden)
         current = self.currentItem()
         if text.strip() and first and (current is None or current.isHidden()):
             self.setCurrentItem(first)  # so Enter picks the top match
@@ -172,123 +187,178 @@ def _stars(n):
     return "★" * n
 
 
-def _search_box(placeholder, popup):
-    box = QLineEdit(placeholderText=placeholder)
-    box.setClearButtonEnabled(True)  # Enter picks the top match through the default (OK) button
-    return box
+SEARCH_WIDTH = 620  # the search overlay's bar and results
+SEARCH_HEIGHT = 10_000  # (as tall as the window: the bar sits near its middle, the matches fill the space below)
+SEARCH_RAISE = 0.35  # how far the bar sits above the middle: this share of the way from the middle to the top
 
 
-class CharacterSearchDialog(Popup):
+class SearchPopup(Popup):
+    """A search over the dimmed app: no box, just a big search bar and, as you type, the matches under it
+    (names, the community's shorthand, and for weapons signatures: "chiori sig"). Clicking a match or Enter
+    picks it (accept() reads self.list's current item); Esc or a click on the dimmed app closes it.
+    self.controls is a row under the bar for anything else the pick needs (a weapon's refinement)."""
+
+    def __init__(self, parent, placeholder, weapons=False, picks=True, hint="", width=SEARCH_WIDTH):
+        super().__init__(parent, "", width, SEARCH_HEIGHT)
+        self.panel.setObjectName("SearchPanel")
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(8)
+        self._above = QWidget()  # (as tall as puts the bar in the middle of the screen: see _centre)
+        self._above.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.body.addWidget(self._above)
+        self.search = QLineEdit(placeholderText=placeholder)
+        self.search.setObjectName("SearchBar")
+        self.search.setClearButtonEnabled(True)
+        self.body.addWidget(self.search)
+        self.controls = QHBoxLayout()
+        self.controls.setSpacing(8)
+        self.body.addLayout(self.controls)
+        self._idle_hint = hint or "Start typing to search  ·  Enter picks the top match  ·  Esc closes"
+        self.hint = QLabel(self._idle_hint)
+        self.hint.setObjectName("SearchHint")
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setWordWrap(True)
+        self.body.addWidget(self.hint)
+        self.list = _IconList(weapons=weapons)
+        self.list.setObjectName("SearchResults")
+        self.list.hide()  # (shown once there's something typed)
+        self.body.addWidget(self.list, 1)
+        self.body.addStretch()  # (keeps the bar at the top while there are no results)
+        self.search.textChanged.connect(self._typed)
+        if picks:
+            self.list.itemClicked.connect(lambda _: self.accept())
+        self.search.setFocus()
+
+    def _cover(self):
+        super()._cover()
+        self._centre()
+
+    def _centre(self):
+        """The bar a little above the middle of the screen (SEARCH_RAISE of the way up from it), the matches below
+        it (the box covers the window's height)."""
+        bar = self.search.sizeHint().height()
+        box = min(SEARCH_HEIGHT, self.height() - 2 * MARGIN)  # (the box's height, as _cover just set it)
+        self._above.setFixedHeight(max(0, int((box - bar) / 2 * (1 - SEARCH_RAISE))))
+
+    def _typed(self, text):
+        self.list.filter(text)
+        typed = bool(text.strip())
+        listed = typed or self.list.keep_checked  # (with nothing typed, a pick of several still lists what's ticked)
+        shown = sum(1 for i in range(self.list.count()) if not self.list.item(i).isHidden()) if listed else 0
+        found = shown > 0
+        if found:  # as tall as its matches (the rest of the screen stays the dimmed app)
+            row = self.list.sizeHintForRow(0) if self.list.count() else 56
+            self.list.setMaximumHeight(shown * max(row, 1) + 2 * self.list.frameWidth() + 12)
+        self.list.setVisible(found)
+        self.hint.setVisible(not found)
+        self.hint.setText("No matches" if typed else self._idle_hint)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.accept()  # (the top match, or the one picked with the arrow keys)
+            return
+        if event.key() in (Qt.Key_Down, Qt.Key_Up) and self.search.hasFocus() and self.list.isVisible():
+            self.list.setFocus()
+            self.list.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        # the box itself is see-through: a click anywhere that isn't the bar, the results or a control closes it
+        spot = self.panel.mapFrom(self, event.position().toPoint())
+        if not self.panel.rect().contains(spot) or self.panel.childAt(spot) in (None, self.hint):
+            self.reject()
+            return
+        QDialog.mousePressEvent(self, event)
+
+    def picked(self):
+        """The match to use: the current one, if it's showing."""
+        item = self.list.currentItem()
+        return item if item is not None and not item.isHidden() and self.list.isVisible() else None
+
+
+class CharacterSearchDialog(SearchPopup):
     """Type to search, then pick one character to add."""
 
     def __init__(self, characters, element, parent=None, title=None):
-        super().__init__(parent, title or f"Add {gamedata.pretty(element)} character", 440, 560)
+        title = title or f"Add {gamedata.pretty(element)} character"
+        super().__init__(parent, f"{title}: search characters…  (e.g. Childe, HT, Kazu)",
+                         hint="" if characters else "Every character of this element is already logged.")
         self.chosen = None
-
-        self.search = _search_box("Search characters…  (e.g. Childe, HT, Kazu)", self)
-        self.list = _IconList()
         for c in sorted(characters, key=lambda c: c.name):
             self.list.add(f"{c.name}\n{_stars(c.rarity)}  {gamedata.weapon_type_name(c.weapon_type)}", c.icon, c.id, rarity=c.rarity)
-        self.search.textChanged.connect(self.list.filter)
-        self.list.itemDoubleClicked.connect(lambda _: self.accept())
-
-        self.body.addWidget(self.search)
-        if not characters:
-            self.body.addWidget(QLabel("Every character of this element is already logged."))
-        self.body.addWidget(self.list, 1)
-        self.body.addWidget(_buttons(self, "Choose"))
-        self.search.setFocus()
 
     def accept(self):
-        item = self.list.currentItem()
-        if item is None or item.isHidden():
+        item = self.picked()
+        if item is None:
             return
         self.chosen = item.data(Qt.UserRole)
         super().accept()
 
 
-class WeaponDialog(Popup):
-    """Pick a weapon of the character's type and a refinement R1–R5."""
+class WeaponDialog(SearchPopup):
+    """Pick a weapon of the character's type and a refinement R1–R5 (Enter with nothing typed keeps the
+    current weapon, at the refinement chosen)."""
 
     def __init__(self, weapons, current_id=None, refinement=1, parent=None):
-        super().__init__(parent, "Choose weapon", 460, 600)
+        current = next((w for w in weapons if w.id == current_id), None)
+        super().__init__(parent, "Choose weapon: search weapons…  (e.g. Homa, PJWS, EL, Chiori sig)", weapons=True,
+                         hint=(f"Now: {current.name}  ·  type to search  ·  Enter keeps it" if current else ""))
         self.weapon_id = None
         self.refinement = refinement
-
-        self.search = _search_box("Search weapons…  (e.g. Homa, PJWS, EL)", self)
-        self.list = _IconList()
+        self.current_id = current_id
         for w in sorted(weapons, key=lambda w: (-w.rarity, w.name)):
-            item = self.list.add(f"{w.name}\n{_stars(w.rarity)}", w.icon, w.id, rarity=w.rarity)
-            if w.id == current_id:
-                self.list.setCurrentItem(item)
-        self.search.textChanged.connect(self.list.filter)
-        self.list.itemDoubleClicked.connect(lambda _: self.accept())
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Refinement"))
+            self.list.add(f"{w.name}\n{_stars(w.rarity)}", w.icon, w.id, rarity=w.rarity)
+        label = QLabel("Refinement")
+        label.setObjectName("SearchHint")
         self.refine = QComboBox()
         self.refine.addItems([f"R{i}" for i in range(1, 6)])
         self.refine.setCurrentIndex(refinement - 1)
-        row.addWidget(self.refine)
-        row.addStretch()
-
-        self.body.addWidget(self.search)
-        self.body.addWidget(self.list, 1)
-        self.body.addLayout(row)
-        self.body.addWidget(_buttons(self))
-        if self.list.currentItem():
-            self.list.scrollToItem(self.list.currentItem())
-        self.search.setFocus()
+        self.controls.addStretch()
+        self.controls.addWidget(label)
+        self.controls.addWidget(self.refine)
 
     def accept(self):
-        item = self.list.currentItem()
-        if item is None or item.isHidden():
+        item = self.picked()
+        if item is None and not self.current_id:
             return  # nothing picked yet
-        self.weapon_id = item.data(Qt.UserRole)
+        self.weapon_id = item.data(Qt.UserRole) if item is not None else self.current_id
         self.refinement = self.refine.currentIndex() + 1
         super().accept()
 
 
-class ArtifactDialog(Popup):
-    """Pick one artifact set (4-piece) or two sets (2-piece + 2-piece)."""
+class ArtifactDialog(SearchPopup):
+    """Pick one artifact set (4-piece) or two sets (2-piece + 2-piece): click (or Enter) ticks a match, OK
+    keeps the choice."""
 
     def __init__(self, artifacts, current_ids=(), parent=None):
-        super().__init__(parent, "Choose artifact sets", 500, 640)
+        super().__init__(parent, "Choose artifact sets: search…  (e.g. VV, TotM, EoSF)", picks=False,
+                         hint="Tick 1 set for 4-piece, or 2 sets for 2-piece + 2-piece")
         self.chosen = []
         self._order = [i for i in current_ids if i]  # selection order: first chosen is the base picture
-
-        hint = QLabel("Tick 1 set for 4-piece, or 2 sets for 2-piece + 2-piece.")
-        hint.setStyleSheet("color: rgba(255,255,255,0.6);")
-        self.search = QLineEdit(placeholderText="Search artifact sets…  (e.g. VV, TotM, EoSF)")
-        self.search.setClearButtonEnabled(True)
-        self.list = _IconList()
         for a in sorted(artifacts, key=lambda a: (-a.rarity, a.name)):
             tip = "\n".join(f"{n}-piece: {b}" for n, b in zip((2, 4), a.bonuses))
             item = self.list.add(a.name, a.icon, a.id, tooltip=tip, rarity=a.rarity)
             # Not ItemIsUserCheckable: clicks anywhere on the row toggle it via _clicked instead.
             item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if a.id in self._order else Qt.Unchecked)
-        self.search.textChanged.connect(self.list.filter)
+        self.list.keep_checked = True  # (the ticked sets stay listed, to untick without searching again)
         self.list.itemChanged.connect(self._changed)
         self.list.itemClicked.connect(self._clicked)
         self.summary = QLabel()
-
+        self.summary.setObjectName("SearchSummary")
         buttons = _buttons(self)
         self.ok = buttons.button(QDialogButtonBox.Ok)
-
-        self.body.addWidget(hint)
-        self.body.addWidget(self.search)
-        self.body.addWidget(self.list, 1)
-        self.body.addWidget(self.summary)
-        self.body.addWidget(buttons)
+        self.controls.addWidget(self.summary, 1)
+        self.controls.addWidget(buttons)
         self._refresh()
-        self.search.setFocus()
+        self._typed("")  # (lists what's ticked already)
 
     def keyPressEvent(self, event):
-        # Enter in the search box ticks the top match instead of closing
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.search.hasFocus():
-            item = self.list.currentItem()
-            if item and not item.isHidden():
+        # Enter ticks the top match instead of closing
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            item = self.picked()
+            if item:
                 self._clicked(item)
             return
         super().keyPressEvent(event)
@@ -310,6 +380,7 @@ class ArtifactDialog(Popup):
         elif item.checkState() == Qt.Unchecked and set_id in self._order:
             self._order.remove(set_id)
         self._refresh()
+        self._typed(self.search.text())  # (what's ticked now is what stays listed)
 
     def _refresh(self):
         names = {self.list.item(i).data(Qt.UserRole): self.list.item(i).text() for i in range(self.list.count())}
@@ -332,6 +403,24 @@ def _field_label(text):
     label = QLabel(text)
     label.setObjectName("FieldLabel")
     return label
+
+
+def relabel_talent_box(box, plus):
+    """A talent's level picker (its index: the base level - 1) listing the levels as they show with the
+    constellation's plus levels added, highlighted when there are some (Nefer's Skill at C3: 4 … 15)."""
+    index = box.currentIndex()
+    box.blockSignals(True)
+    box.clear()
+    box.addItems([str(base + plus) for base in range(1, 16 - plus)])
+    box.setMaxVisibleItems(box.count())
+    box.setCurrentIndex(max(0, min(index, box.count() - 1)))
+    box.blockSignals(False)
+    box.setProperty("boosted", "true" if plus else "false")
+    box.style().unpolish(box)
+    box.style().polish(box)
+    box.setToolTip(box.toolTip().split("  (")[0] + (f"  (+{plus} from the constellation)" if plus else ""))
+    if box.currentIndex() != index:
+        box.currentIndexChanged.emit(box.currentIndex())
 
 
 def _level_box(items, index, tooltip):
@@ -411,6 +500,8 @@ class BuildDialog(Popup):
             self.talent_boxes.append(box)
             talents.addWidget(box)
         talents.addStretch()
+        self.cons_box.currentIndexChanged.connect(self._relabel_talents)
+        self._relabel_talents()
         talent_col.addLayout(talents)
         levels.addLayout(talent_col, 1)
         self.body.addSpacing(6)
@@ -446,6 +537,12 @@ class BuildDialog(Popup):
         ready = bool(self.values["weapon_id"] and self.values["artifact1"])
         self.ok.setEnabled(ready)
         self.missing.setVisible(not ready)
+
+    def _relabel_talents(self):
+        """The talent pickers list levels with this constellation's levels added (the base level is kept)."""
+        added = gamedata.talent_boosts_at(self.info.id, self.cons_box.currentIndex())
+        for box, plus in zip(self.talent_boxes, added):
+            relabel_talent_box(box, plus)
 
     def _pick_weapon(self):
         weapons = [w for w in self.index.weapons.values() if w.type == self.info.weapon_type]

@@ -4,7 +4,7 @@ Claude Code Project
 
 A desktop companion for **Genshin Impact**: a character, weapon and artifact database in Prydwen's style, a log of your teams' DPS, and planners for leveling, tier lists and endgame content.
 
-Built with Python and PySide6 (Qt) on game data from [Project Amber](https://gi.yatta.moe). Windows, current version **1.2.0** ([changelog](CHANGELOG.md)).
+Built with Python and PySide6 (Qt) on game data from [Project Amber](https://gi.yatta.moe). Windows, current version **1.2.1** ([changelog](CHANGELOG.md)).
 
 ## Features
 

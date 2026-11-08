@@ -1,4 +1,4 @@
-"""Unreleased characters and weapons: what Project Amber's "Unreleased Content" setting shows.
+"""Unreleased characters, weapons and artifact sets: what Project Amber's "Unreleased Content" setting shows.
 
 Project Amber doesn't serve these itself; like the website, this reads them from api.lunaris.moe and
 turns them into the same shapes as Project Amber's data (CharInfo / WeaponInfo for the lists, and
@@ -9,6 +9,7 @@ beyond gamedata.fetch_* asking here first. The data is datamined and changes bet
 import json
 import re
 import threading
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from functools import lru_cache
@@ -28,7 +29,11 @@ _NOT_NEW_WEAPONS = {11419, 11420, 11421, 11429}
 
 CHARACTER_IDS = set()  # str ids of unreleased characters in the last list read
 WEAPON_IDS = set()  # int ids of unreleased weapons
+ARTIFACT_IDS = set()  # int ids of unreleased artifact sets
 _lock = threading.Lock()
+# a set's pieces, Lunaris' names -> the game's slots (Project Amber's)
+_SLOTS = {"flower": "EQUIP_BRACER", "plume": "EQUIP_NECKLACE", "sands": "EQUIP_SHOES", "goblet": "EQUIP_RING",
+          "circlet": "EQUIP_DRESS"}
 
 
 @lru_cache(maxsize=None)
@@ -42,11 +47,55 @@ def _version():
     return _get("version.json")["version"]
 
 
+# ----- rough English for text the data only has in another language -----
+# (datamined entries can come before their English text: a new set named "肇史之遗")
+TRANSLATE = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q="
+_FOREIGN = re.compile(r"[Ѐ-ӿ぀-ヿ㐀-鿿가-힯豈-﫿]")  # Cyrillic, CJK, kana, Hangul
+_translations = None  # {original: English}, kept on disk
+_translate_lock = threading.Lock()
+
+
+def english(text, name=False):
+    """text as it is if it's English (or empty), else a rough machine translation (saved, so each is translated
+    once; the original if the translator can't be reached). name: title-cased, like the game's names."""
+    global _translations
+    if not text or not _FOREIGN.search(text):
+        return text
+    plain = gamedata.clean(text) if "<" in text or "{" in text else text  # (the game's markup doesn't survive it)
+    with _translate_lock:
+        if _translations is None:
+            file = gamedata.CACHE_DIR / "translations.json"
+            try:
+                _translations = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                _translations = {}
+        done = _translations.get(plain)
+    if done is None:
+        try:
+            req = urllib.request.Request(TRANSLATE + urllib.parse.quote(plain), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                parts = json.loads(resp.read().decode("utf-8"))[0]
+            done = "".join(p[0] for p in parts if p and p[0]).strip()
+        except Exception:
+            return text
+        with _translate_lock:
+            _translations[plain] = done
+            file = gamedata.CACHE_DIR / "translations.json"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(json.dumps(_translations, ensure_ascii=False, indent=1), encoding="utf-8")
+    if name:
+        small = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"}
+        words = done.split()
+        done = " ".join(w if i and w.lower() in small else w[:1].upper() + w[1:] for i, w in enumerate(words))
+    return done
+
+
 def clear_cache():
     _get.cache_clear()
     character_detail.cache_clear()
     character_markup.cache_clear()
     weapon_detail.cache_clear()
+    artifact_detail.cache_clear()
 
 
 def fetch_lists(known_characters, known_weapons, known_ids=()):
@@ -62,7 +111,7 @@ def fetch_lists(known_characters, known_weapons, known_ids=()):
         if cid in known_ids or name in known_characters or name in _NOT_NEW or element not in gamedata.ELEMENTS:
             continue
         chars[cid] = UnreleasedChar(
-            cid, name, element, c.get("weaponType") or "", 5 if c.get("qualityType") == "QUALITY_ORANGE" else 4,
+            cid, english(name, name=True), element, c.get("weaponType") or "", 5 if c.get("qualityType") == "QUALITY_ORANGE" else 4,
             f"{ASSETS}avataricon/UI_AvatarIcon_{_icon_name(c)}.webp", "", FUTURE,
             gacha=c.get("GachaImg") or "",
         )
@@ -71,7 +120,7 @@ def fetch_lists(known_characters, known_weapons, known_ids=()):
         if not wid.isdigit() or int(wid) in known_ids or name in known_weapons or int(wid) in _NOT_NEW_WEAPONS:
             continue
         weapons[int(wid)] = gamedata.WeaponInfo(
-            int(wid), name, w.get("weaponType") or "", _rarity(w.get("qualityType")),
+            int(wid), english(name, name=True), w.get("weaponType") or "", _rarity(w.get("qualityType")),
             f"{ASSETS}weaponicon/{w.get('weaponIcon')}.webp", (10 ** 9, int(wid) % 100),
         )
     with _lock:
@@ -183,7 +232,7 @@ def _talent(skill, levelled):
     ]
     cost = _number((mult.get("Energy Cost") or [None])[0])
     return NS(
-        name=skill.get("name") or "", description=skill.get("description") or "",
+        name=english(skill.get("name") or "", name=True), description=english(skill.get("description") or ""),
         icon=f"{ASSETS}skills/{skill.get('icon')}.webp", upgrades=upgrades,
         cooldown=_number((mult.get("CD") or [None])[0]), cost=int(cost) if cost else None,
     )
@@ -203,14 +252,14 @@ def character_detail(char_id):
     known = lambda v: "" if not v or "???" in str(v) else v  # noqa: E731
     return NS(
         unreleased=True,
-        info=NS(title=info.get("title") or "", detail=info.get("description") or "",
+        info=NS(title=english(info.get("title") or "", name=True), detail=english(info.get("description") or ""),
                 constellation=info.get("constellation") or "", native=known(info.get("affiliation")),
                 cv=[NS(lang=lang, va=va) for lang, va in (info.get("cv") or {}).items() if known(va)]),
         birthday=NS(month=int(month or 0), day=int(day or 0)),
         region="", release=None,
         talents=talents,
         constellations=[
-            NS(name=c.get("name") or "", description=c.get("description") or "",
+            NS(name=english(c.get("name") or "", name=True), description=english(c.get("description") or ""),
                icon=f"{ASSETS}skills/{c.get('icon')}.webp")
             for _k, c in sorted(constellations.items(), key=lambda kv: int(re.sub(r"\D", "", kv[0]) or 0))
         ],
@@ -239,11 +288,64 @@ def weapon_detail(weapon_id):
     return NS(
         unreleased=True,
         rarity=_rarity(raw.get("qualityType")),
-        description=raw.get("weaponDesc") or "",
-        affix=NS(name=passive.get("name") or "",
-                 upgrades=[NS(description=refinements[k].get("description") or "") for k in sorted(refinements, key=int)])
+        description=english(raw.get("weaponDesc") or ""),
+        affix=NS(name=english(passive.get("name") or "", name=True),
+                 upgrades=[NS(description=english(refinements[k].get("description") or ""))
+                           for k in sorted(refinements, key=int)])
         if refinements else None,
         level_stats=_level_table(sorted(rows, key=lambda r: r["level"])),
+    )
+
+
+# ----- artifact sets -----
+def fetch_artifacts(known_ids, known_names):
+    """{id: ArtifactInfo} for the artifact sets Project Amber doesn't have yet (by id or name), with their set
+    bonuses (from each set's own entry). Only sets newer than every released one: the list also has sets that
+    never came out (Glacier and Snowfield, a "???" test entry)."""
+    known_ids, out = set(known_ids), {}
+    newest = max((i for i in known_ids if isinstance(i, int)), default=0)
+    for sid, a in _get(f"{_version()}/artifactlist.json").items():
+        name = a.get("enName") or ""
+        if not sid.isdigit() or int(sid) <= newest or name in known_names or not name.strip("? "):
+            continue
+        try:
+            bonuses = artifact_detail(int(sid)).bonuses
+        except Exception:
+            bonuses = []
+        out[int(sid)] = gamedata.ArtifactInfo(int(sid), english(name, name=True), _rarity(a.get("qualityType")),
+                                              _artifact_icon(a.get("setIcon")), bonuses, (10 ** 9, int(sid)))
+    with _lock:
+        ARTIFACT_IDS.clear()
+        ARTIFACT_IDS.update(out)
+    return out
+
+
+def _artifact_icon(icon):
+    return f"{ASSETS}artifacts/{icon}.webp" if icon else ""
+
+
+def is_artifact(set_id):
+    try:
+        return int(set_id) in ARTIFACT_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+@lru_cache(maxsize=None)
+def artifact_detail(set_id):
+    """A set's detail in the shape of Project Amber's (rarity_list, artifacts: pos / name / icon), plus bonuses."""
+    info = _get(f"{_version()}/en/artifact/{int(set_id)}.json").get("info") or {}
+    bonuses = info.get("setBonuses") or {}
+    pieces = info.get("pieces") or {}
+    rarity = _rarity(info.get("qualityType"))
+    return NS(
+        unreleased=True,
+        rarity_list=list(range(max(1, rarity - 1), rarity + 1)) if rarity >= 4 else [rarity],
+        bonuses=[english(bonuses[k].get("description") or "")
+                 for k in sorted(bonuses, key=lambda k: int(re.sub(r"\D", "", k) or 0))],
+        artifacts=[NS(pos=_SLOTS.get(slot, slot), name=english(p.get("name") or "", name=True),
+                      icon=_artifact_icon(p.get("icon")))
+                   for slot, p in pieces.items()],
     )
 
 

@@ -28,9 +28,10 @@ from PySide6.QtWidgets import (
 
 import gamedata
 from character_page import PRYDWEN_ELEMENTS, Hero, KitSection, _label, fill_hero, page_css
-from dialogs import ArtifactDialog, CharacterSearchDialog, WeaponDialog, confirm
+from dialogs import ArtifactDialog, CharacterSearchDialog, WeaponDialog, confirm, relabel_talent_box
 from store import BUILD_FIELDS
-from widgets import CORNER, ImageTile, card_pixmap, clear_layout, corners, filter_button, themed_calendar
+from widgets import (CORNER, ImageTile, card_pixmap, clear_layout, corners, filter_button, talents_text,
+                     themed_calendar)
 
 # DPS = total damage ÷ the mode's time (seconds)
 MODES = [("abyss", "Spiral Abyss", 90), ("fearless", "Stygian Fearless", 120), ("dire", "Stygian Dire", 120)]
@@ -45,6 +46,10 @@ ROW_FULL_WIDTH = 1080  # a run's summary row narrower than this uses the dense c
 DENSE_PORTRAIT = 56
 PORTRAIT = 64  # team portraits in a run's summary, each with its weapon and artifact set beside it
 GEAR_ICON = (PORTRAIT - 3) // 2
+SORT_KEY = "log_sort"  # the runs' order (one setting for every character's log)
+RUN_SORTS = [("best", "Best", "Each mode's highest run first, then the rest newest first"),
+             ("date", "Date", "Newest first"),
+             ("damage", "Highest DMG", "Highest total damage first")]
 SUMMARY_COLUMN = 200  # a run's date / DPS / team name, the same width in every row (so the teams line up)
 LEVELS_COLUMN = 54  # a teammate's "C6" and "10/13/13", the same width for each (so the cells are evenly spaced)
 NOTES_WIDTH = 300  # the run's notes on the right of the summary
@@ -205,6 +210,7 @@ class TeamCard(QFrame):
         talents_col.addWidget(_label("TALENTS", "FieldLabel"))
         talents = QHBoxLayout()
         talents.setSpacing(0)
+        self.talent_boxes = []
         for i in range(3):
             if i:
                 slash = QLabel("/")
@@ -214,6 +220,7 @@ class TeamCard(QFrame):
                               ["Normal Attack", "Elemental Skill", "Elemental Burst"][i])
             box.currentIndexChanged.connect(lambda idx, i=i: self._set(**{f"talent{i + 1}": idx + 1}))
             talents.addWidget(box)
+            self.talent_boxes.append(box)
         talents.addStretch()
         talents_col.addLayout(talents)
         levels.addLayout(talents_col, 1)
@@ -221,7 +228,8 @@ class TeamCard(QFrame):
         cons_col.setSpacing(0)
         cons_col.addWidget(_label("CONS", "FieldLabel"))
         cons = self._combo([f"C{n}" for n in range(7)], self.member.get("constellation") or 0, "Constellation level")
-        cons.currentIndexChanged.connect(lambda idx: self._set(constellation=idx))
+        cons.currentIndexChanged.connect(lambda idx: (self._relabel_talents(idx), self._set(constellation=idx)))
+        self._relabel_talents(self.member.get("constellation") or 0)
         cons_col.addWidget(cons)
         levels.addLayout(cons_col)
         v.addLayout(levels)
@@ -262,6 +270,11 @@ class TeamCard(QFrame):
         else:
             self.artifact_tile.clear()
             self.artifact_tile.setToolTip("Choose artifact sets")
+
+    def _relabel_talents(self, constellation):
+        """The talent pickers list levels with the constellation's levels added (the base level is kept)."""
+        for box, plus in zip(self.talent_boxes, gamedata.talent_boosts_at(self.info.id, constellation)):
+            relabel_talent_box(box, plus)
 
     def _set(self, **fields):
         self.member.update(fields)
@@ -711,7 +724,8 @@ class RunItem(QFrame):
         levels.setSpacing(0)
         cons = QLabel(f"C{member.get('constellation') or 0}")
         cons.setObjectName("MemberCons")
-        talents = QLabel("/".join(str(member.get(f"talent{i}") or 1) for i in (1, 2, 3)))
+        talents = QLabel(talents_text(member.get("char_id"), member.get("constellation"),
+                                      [member.get(f"talent{i}") for i in (1, 2, 3)]))
         talents.setObjectName("MemberTalents")
         levels.addStretch()
         levels.addWidget(cons)
@@ -911,18 +925,38 @@ class LogPage(QWidget):
     def _render_runs(self, keep_open=()):
         clear_layout(self.runs_host)
         runs = self.store.runs(self.char_id)
+        # "RUNS · 4" with the order on the right: best first, newest first, or highest damage first
+        head = QWidget()
+        hh = QHBoxLayout(head)
+        hh.setContentsMargins(0, 0, 0, 0)
+        hh.setSpacing(4)
         self._runs_kicker = _label(f"RUNS · {len(runs)}", "PanelKicker")
-        self.runs_host.addWidget(self._runs_kicker)
+        hh.addWidget(self._runs_kicker)
+        hh.addStretch()
+        sort = self.store.get_setting(SORT_KEY, "best")
+        if len(runs) > 1:
+            hh.addWidget(_label("SORT", "FieldLabel"))
+            for key, text, tip in RUN_SORTS:
+                btn = filter_button(text, tooltip=tip)
+                btn.setChecked(key == sort)
+                btn.clicked.connect(lambda _=False, k=key: self._set_sort(k))
+                hh.addWidget(btn)
+        self.runs_host.addWidget(head)
         if not runs:
             empty = QLabel("No runs yet. Use “+ Add run” to log a team, its damage and the DPS it works out to.")
             empty.setStyleSheet("color: rgba(255,255,255,0.55);")
             self.runs_host.addWidget(empty)
         record = self.store.character(self.char_id)
-        # each mode's highest-DPS run is marked automatically and listed first (Spiral Abyss, then the
-        # Stygian ones); the rest newest first
+        # each mode's highest-DPS run is marked automatically; by default those are listed first (Spiral Abyss,
+        # then the Stygian ones), the rest newest first
         self._best_ids = self._bests()
         order = list(self._best_ids.values())
-        runs.sort(key=lambda r: order.index(r["id"]) if r["id"] in order else len(order))
+        if sort == "date":  # (newest first; the same day: the one logged last)
+            runs.sort(key=lambda r: (r.get("run_date") or "", r["id"]), reverse=True)
+        elif sort == "damage":
+            runs.sort(key=lambda r: (r.get("damage") or 0, r["id"]), reverse=True)
+        else:
+            runs.sort(key=lambda r: order.index(r["id"]) if r["id"] in order else len(order))
         # narrow or not, worked out once here, so the rows aren't drawn wide and then again narrow
         kicker_room = visible_room(self._runs_kicker, ROW_FULL_WIDTH)
         dense = kicker_room < ROW_FULL_WIDTH
@@ -936,6 +970,11 @@ class LogPage(QWidget):
             item.toggled.connect(self._run_toggled)
             self.runs_host.addWidget(item)
         self._update_focus()
+
+    def _set_sort(self, key):
+        self.store.set_setting(SORT_KEY, key)
+        open_ids = [i.run_id for i in self._items() if i.expanded]
+        self._render_runs(keep_open=open_ids)
 
     def _bests(self):
         """{mode: id of its highest-DPS run} for the modes that have runs."""

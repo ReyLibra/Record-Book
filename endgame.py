@@ -26,6 +26,7 @@ MAX_AGE = 6 * 3600
 FMT = "%Y-%m-%d %H:%M:%S"
 THEATER_LAUNCH = "2024-07-01"  # older Theater entries are the game's tests from before it came out
 THEATER_SEASON_OFFSET = 0  # a season's number is its id
+THEATER_VERSIONS = 6  # how many of Lunaris's newest data versions a season's real schedule is looked for in
 STYGIAN_LEVELS = ["Hard", "Menacing", "Fearless", "Dire"]  # its four level-90+ difficulties, in order
 THEATER_LEVELS = {"1": "Easy", "2": "Normal", "3": "Hard", "4": "Visionary", "5": "Lunar"}
 THEATER_ELEMENTS = {2: "PYRO", 3: "HYDRO", 4: "DENDRO", 5: "ELECTRO", 6: "CRYO", 7: "ANEMO", 8: "GEO"}
@@ -62,7 +63,13 @@ def versions():
 
 
 def _parse(text):
-    return datetime.strptime(text[:19], FMT)
+    """'2026-11-01 04:00:00' -> datetime (read by position: strptime took ~2s for the lists' 800-odd dates,
+    on a thread that held up the window while it started)."""
+    try:
+        return datetime(int(text[0:4]), int(text[5:7]), int(text[8:10]),
+                        int(text[11:13] or 0), int(text[14:16] or 0), int(text[17:19] or 0))
+    except (ValueError, IndexError):
+        return datetime.strptime(text[:19], FMT)
 
 
 def _months_later(day, months, reset_day):
@@ -122,9 +129,25 @@ def fetch_abyss_list():
     return _monthly(entries, (1, 16), "openTime", "closeTime")
 
 
+def _real_season(item):
+    """A Theater season with its real schedule: from the 1st of a month at 4:00, for about a month (a game test
+    build has placeholders: a day each, from whenever the build was made)."""
+    start, end = _parse(item["beginTime"]), _parse(item["endTime"])
+    return start.day == 1 and start.hour == 4 and 12 <= (end - start).days <= 40
+
+
 def fetch_theater_list():
-    latest = versions()[0]
-    raw = _get(f"{DATA}{latest}/roleplaylist.json", f"roleplaylist-{latest}.json")
+    # each season from the newest data that has it for real (a test build's data can have every season as a
+    # placeholder: 7.2.50's were one day each, with no elements and no stages)
+    raw = {}
+    for version in versions()[:THEATER_VERSIONS]:
+        try:
+            listed = _get(f"{DATA}{version}/roleplaylist.json", f"roleplaylist-{version}.json")
+        except Exception:
+            continue
+        for key, item in listed.items():
+            if key not in raw or (not _real_season(raw[key]) and _real_season(item)):
+                raw[key] = item
     entries = []
     for key in sorted(raw, key=int):
         item = raw[key]
@@ -187,11 +210,18 @@ def mark(entries, now):
 # ----- details -----
 def _detail(kind, entry_id):
     """An Abyss ('tower') or Theater ('roleplay') entry's line-up, from the newest data version that has it."""
+    placeholder = None
     for version in versions()[:6]:
         try:
-            return _get(f"{DATA}{version}/en/{kind}/{entry_id}.json", f"{kind}-{version}-{entry_id}.json")
+            data = _get(f"{DATA}{version}/en/{kind}/{entry_id}.json", f"{kind}-{version}-{entry_id}.json")
         except Exception:
             continue
+        if kind == "roleplay" and not data.get("difficultyConfig"):  # a test build's empty placeholder
+            placeholder = placeholder or data
+            continue
+        return data
+    if placeholder is not None:
+        return placeholder
     raise LookupError(f"No {kind} data for {entry_id}")
 
 

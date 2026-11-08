@@ -19,15 +19,15 @@ from PySide6.QtWidgets import (
 
 import buff_totals
 import gamedata
-import buff_scan
 from buffs_data import ELEMENT_TAGS, FLAGS, LEGEND, TYPES, WHO, source_kind
 from search import matches
 from widgets import ACCENT, MUTED, FilterGroup, card_pixmap, clear_layout, filter_button, glossary_tooltips, section_header
 
 # settings: what buff_scan read from each character's kit, and which scanner version read it
 AUTO_KEY = "auto_buffs"  # {char_id: {"name": str, "entries": [[...]], "terms": {term: [explanation, source]}}}
-KNOWN_KEY = "buff_known_chars"  # [char_id]: characters whose kits have been read
-SCAN_KEY = "buff_scan_version"  # buff_scan.VERSION the saved results came from
+KNOWN_KEY = "buff_known_chars"  # (older saves) [char_id]: characters whose kits had been read
+SCAN_KEY = "buff_scan_version"  # (older saves) the buff_scan.VERSION all of those came from
+VERSIONS_KEY = "buff_scan_versions"  # {char_id: buff_scan.VERSION their saved reading came from}
 
 PORTRAIT = 60
 LEFT_WIDTH = 250
@@ -656,24 +656,37 @@ class BuffsPage(QWidget):
         if not self.cards:
             self.reload()
 
-    def scan_is_current(self):
-        """Whether the saved kit readings come from this version of the scanner."""
-        return self.store.get_setting(SCAN_KEY) == buff_scan.VERSION
+    def scan_versions(self):
+        """{char_id: the scanner version their saved reading came from} (from an older save: everyone it
+        listed as read, at the version it was read with)."""
+        versions = self.store.get_setting(VERSIONS_KEY)
+        if versions is None:
+            old = self.store.get_setting(SCAN_KEY)
+            versions = {str(c): old for c in self.store.get_setting(KNOWN_KEY) or []} if old else {}
+        return dict(versions)
 
     def reload(self, force=False):
-        """Rebuild every card from the saved kit readings. Off screen it only notes that it's due (the cards
-        are built when the page is opened), unless force: the loading screen builds them before the app shows."""
+        """Build every card from the saved kit readings (force: the loading screen builds them before the app
+        shows). With cards already up, the new ones are built off screen while the old ones stay, and swapped in
+        when they're all done: the page never empties to "Loading buffs…" after a kit scan."""
         if not self.index:
             return
-        if not self.isVisible() and not force:
-            self._stale = True
-            return
         self._stale = False
-        clear_layout(self.list)  # also hides any open tooltip before the cards go
-        self.list.addStretch()
-        self.cards = []
-        self._shown = {}
-        saved = self.store.get_setting(AUTO_KEY, {}) if self.scan_is_current() else {}
+        if self.cards and not force:  # a rebuild: into a fresh list, unseen until it's done
+            host = QWidget()
+            target = QVBoxLayout(host)
+            target.setContentsMargins(self.list.contentsMargins())
+            target.setSpacing(self.list.spacing())
+            target.addStretch()
+            self._target = (host, target, [])
+        else:
+            clear_layout(self.list)  # also hides any open tooltip before the cards go
+            self.list.addStretch()
+            self.cards = []
+            self._shown = {}
+            self._target = None
+        # (readings from an older scanner still show while that kit is read again)
+        saved = self.store.get_setting(AUTO_KEY, {}) or {}
         # kits are read once per Traveler element (as Aether); show them under whichever twin is chosen
         by_name = {c.name: c for c in self.index.characters.values()}
         pending = []
@@ -696,7 +709,7 @@ class BuffsPage(QWidget):
         # the list stays hidden until every card is built, so it doesn't grow and jump while loading; behind the
         # loading screen it's up from the start instead, so each card is styled and laid out once, as it's added
         # (revealing ~2,000 widgets at the end took seconds)
-        if not getattr(self, "_preloading", False):
+        if not getattr(self, "_preloading", False) and self._target is None:
             self._show_message("Loading buffs…" if pending else "Reading every character's kit for buffs… (only the first time)")
         self._build_more(self._generation)
 
@@ -716,6 +729,13 @@ class BuffsPage(QWidget):
             self._show_count()
             QTimer.singleShot(0, lambda: self._build_more(generation))
         else:
+            if self._target is not None:  # a rebuild: swap the new list in for the old one
+                host, target, cards = self._target
+                self._target = None
+                position = self.scroll.verticalScrollBar().value()
+                self.scroll.setWidget(host)  # (the old list and its cards go with the widget it replaces)
+                self.list, self.cards, self._shown = target, cards, {}
+                QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(position))
             self.apply_filter()  # shows the list (or "No buffs match…") now that every card is built
             self._sort()
             self._preloading = False
@@ -751,8 +771,9 @@ class BuffsPage(QWidget):
             keys[term] = key
         card = CharacterBuffs(info, "", [_Buff(*e) for e in entries], keys, [tuple(x) for x in stacking])
         card.open_character.connect(self.open_character)
-        self.cards.append(card)
-        self.list.insertWidget(self.list.count() - 1, card)
+        _host, layout, cards = self._target if getattr(self, "_target", None) else (None, self.list, self.cards)
+        cards.append(card)
+        layout.insertWidget(layout.count() - 1, card)
         if getattr(self, "_preloading", False) and self._card_width() > 100:
             card.resize(self._card_width(), card.height())  # (hidden, the list doesn't size it yet)
         return card

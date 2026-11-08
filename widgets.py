@@ -326,6 +326,7 @@ QPushButton#HomeItem:hover {{ border-color: {ACCENT}; background: rgba(0,158,236
 #Pill[kind="accent"] {{ background: rgba(0,158,236,0.16); color: #6cc6f5; }}
 #Pill[kind="solid"] {{ background: {ACCENT}; color: #ffffff; padding: 2px 7px; }}
 #Pill[kind="green"] {{ background: rgba(61,220,132,0.16); color: #3ddc84; }}
+#Pill[kind="orange"] {{ background: rgba(245,161,66,0.18); color: #f5a142; }}
 #Pill[kind="muted"] {{ background: rgba(255,255,255,0.07); color: rgba(255,255,255,0.78); }}
 QPushButton#PillButton {{ background: rgba(0,158,236,0.16); color: #6cc6f5; border: none; border-radius: 4px; padding: 2px 8px;
                          font-size: 8pt; font-weight: 700; }}
@@ -344,6 +345,7 @@ QPushButton#SupportCard:hover {{ border-color: {ACCENT}; background: rgba(0,158,
 #SupportTeams {{ font-size: 8pt; font-weight: 700; }}
 #SupportRank {{ color: {MUTED}; font-weight: 800; font-size: 10pt; min-width: 14px; }}
 #TimerValue {{ color: #ffffff; font-weight: 800; font-size: 11.5pt; }}
+#TimerValue[soon="true"] {{ color: #f5a142; }}
 #BannerTimer {{ color: {ACCENT}; font-weight: 700; font-size: 9pt; }}
 #BannerTitle {{ font-size: 10.5pt; }}
 QPushButton#CarouselArrow {{ font-size: 13pt; padding: 0 9px 3px 9px; border-radius: 4px; }}
@@ -375,6 +377,7 @@ QPushButton#NotePicture:hover {{ border-color: #e05561; }}
 #TodoBand #TodoRank {{ color: #ffffff; background: transparent; font-size: 11pt; /* fixed */ }}
 #GoalHeading {{ color: #d6d9df; font-size: 9.5pt; font-weight: 800; padding-top: 4px; }}
 #GoalValue {{ color: #ffffff; font-size: 10pt; font-weight: 700; }}
+#GoalValue[boosted="true"] {{ color: #6cc6f5; }}
 #GoalArrow {{ color: #8c909b; font-size: 10pt; }}
 #GoalWhat {{ color: #8c909b; font-size: 9pt; }}
 #DomainRow {{ background: rgba(12,13,16,0.4); border: 1px solid {PANEL_BORDER}; }}
@@ -480,6 +483,12 @@ QComboBox#TalentBox {{ background: transparent; border: 1px solid transparent; b
 QComboBox#TalentBox:hover {{ background: rgba(0,158,236,0.18); border-color: {ACCENT}; }}
 QComboBox#TalentBox:on {{ background: rgba(0,158,236,0.25); border-color: {ACCENT}; }}
 QComboBox#TalentBox:disabled {{ background: transparent; border-color: transparent; color: #ffffff; }}
+QComboBox#TalentBox[boosted="true"] {{ color: #6cc6f5; }}
+QToolButton#LevelPick {{ background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 2px 6px;
+                         font-size: 13pt; font-weight: 700; color: #ffffff; }}
+QToolButton#LevelPick:hover {{ background: rgba(0,158,236,0.18); border-color: {ACCENT}; }}
+QToolButton#LevelPick[boosted="true"] {{ color: #6cc6f5; }}
+QToolButton#LevelPick::menu-indicator {{ image: none; width: 0; }}
 QComboBox#TalentBox::drop-down {{ width: 0; border: none; }}
 QComboBox#TalentBox::down-arrow {{ image: none; width: 0; }}
 QComboBox QAbstractItemView {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; selection-background-color: rgba(0,158,236,0.35); }}
@@ -492,6 +501,15 @@ QDialog {{ background: {PAGE_BG}; }}
 /* popups: no window frame, a black see-through box over the dimmed app */
 QDialog#Popup {{ background: transparent; }}
 #PopupPanel {{ background: rgba(8,8,10,0.86); border: 1px solid {BAR_BORDER}; }}
+/* the search overlay: no box, a big bar over the dimmed app and the matches under it */
+#SearchPanel {{ background: transparent; border: none; }}
+QLineEdit#SearchBar {{ background: rgba(14,15,19,0.97); border: 1px solid {ACCENT}; border-radius: 0;
+                       border-top-right-radius: 10px; border-bottom-left-radius: 10px;
+                       padding: 12px 16px; font-size: 14pt; color: #ffffff; }}
+#SearchHint {{ color: rgba(255,255,255,0.72); font-size: 9.5pt; background: transparent; padding: 6px 0; }}
+#SearchSummary {{ color: #ffffff; font-size: 10pt; font-weight: 700; background: transparent; }}
+QListWidget#SearchResults {{ background: rgba(14,15,19,0.95); border: 1px solid {BAR_BORDER}; border-radius: 0;
+                             border-top-right-radius: 10px; border-bottom-left-radius: 10px; padding: 4px; }}
 #PopupPanel QListWidget {{ background: rgba(0,0,0,0.35); border: 1px solid {BAR_BORDER}; }}
 #PopupTitle {{ font-size: 13pt; font-weight: 700; color: #ffffff; }}
 QPushButton#PopupClose {{ background: transparent; border: none; padding: 2px 6px; color: rgba(255,255,255,0.6);
@@ -1268,6 +1286,20 @@ class Nebula:
             p.setBrush(QColor(255, 255, 255, int(235 * shown)))
             p.drawEllipse(QPointF(x, y), size, size)
         p.restore()
+
+
+BOOSTED = "#6cc6f5"  # a talent level raised by a constellation (the accent's light shade, in every theme)
+
+
+def talents_text(char_id, constellation, levels, sep="/", pad=False):
+    """Talent levels as rich text, with the constellation's levels added and those talents highlighted
+    ("10/<13>/<13>" at C6). pad: two digits ("06/09/13", Home's showcase)."""
+    shown, boosted = gamedata.talent_levels(char_id, constellation, levels)
+    parts = []
+    for level, up in zip(shown, boosted):
+        text = f"{level:02d}" if pad else str(level)
+        parts.append(f"<span style='color:{BOOSTED}'>{text}</span>" if up else text)
+    return sep.join(parts)
 
 
 def tint(pixmap, color):

@@ -28,12 +28,14 @@ from PySide6.QtGui import QIcon
 import gamedata
 import materials
 import servers
-from dialogs import CharacterSearchDialog, Popup, _IconList, _buttons, _field_label, _search_box, _stars, confirm
+from dialogs import CharacterSearchDialog, Popup, SearchPopup, _buttons, _field_label, _stars, confirm
 from widgets import RARITY_COLORS, FlowLayout, card_pixmap, clear_layout, section_header
 
 TASKS_KEY = "todo"
 OWNED_KEY = "todo_owned"  # {material id: how many you have}, taken off the summary's totals
 CARD_WIDTH = 330  # a goal's card
+PAUSED_OPACITY = 0.45  # a paused goal's card
+RENDER_BATCH_MS = 120  # goals that finish loading within this of each other are drawn together
 MAT_ICON = 40
 PORTRAIT = 80
 SUMMARY_WIDTH = 300
@@ -275,7 +277,7 @@ def allocate(tasks, details, owned):
 
     for task in tasks:
         costs = (details.get(task["id"]) or {}).get("costs")
-        if not costs:
+        if not costs or task.get("paused"):  # (a paused goal gets nothing, and needs nothing)
             continue
         need = materials.total(costs)
         mine, made = {}, {}
@@ -297,6 +299,62 @@ def allocate(tasks, details, owned):
                 made[item_id] = make
         crafted[task["id"]] = made
     return covered, crafted
+
+
+def spend(owned, need):
+    """The inventory after using what a goal needs: each material from what you have of it, and what's short
+    from the tier below, three for one (as allocate counts crafting). owned: {id (str): count}; returns the same
+    shape, without the zeros."""
+    left = {int(k): v for k, v in owned.items()}
+
+    def use(chain, i, n):
+        own = min(n, left.get(chain[i], 0))
+        left[chain[i]] = left.get(chain[i], 0) - own
+        if n > own and i:
+            use(chain, i - 1, (n - own) * CRAFT_RATIO)
+
+    for item_id, count in sorted(need.items(), key=lambda kv: (materials.items().get(kv[0]) or {}).get("rank", 0)):
+        chain = family(item_id)
+        use(chain, chain.index(item_id) if item_id in chain else 0, count)
+    return {str(k): v for k, v in left.items() if v > 0}
+
+
+class FinishDialog(Popup):
+    """Remove/Done: "Subtract materials" (it's done: what it needs comes out of your inventory), "Remove only",
+    or Cancel. After exec(), subtract says which."""
+
+    def __init__(self, name, has_materials, parent=None):
+        super().__init__(parent, "Remove/Done", 460)
+        self.subtract = False
+        text = QLabel(f"Take <b>{name}</b> off the To Do List."
+                      + ("<br><br><b>Subtract materials</b>: it's done, so the materials it needs are taken out of "
+                         "your inventory (any it would craft, from the tier below).<br><b>Remove only</b>: your "
+                         "inventory stays as it is." if has_materials else ""))
+        text.setWordWrap(True)
+        self.body.addWidget(text)
+        self.body.addSpacing(6)
+        row = QHBoxLayout()
+        row.addStretch()
+        if has_materials:
+            subtract = QPushButton("Subtract materials")
+            subtract.setObjectName("Primary")
+            subtract.setCursor(Qt.PointingHandCursor)
+            subtract.clicked.connect(lambda: self._close(True))
+            row.addWidget(subtract)
+        remove = QPushButton("Remove only" if has_materials else "Remove")
+        remove.setObjectName("" if has_materials else "Primary")
+        remove.setCursor(Qt.PointingHandCursor)
+        remove.clicked.connect(lambda: self._close(False))
+        row.addWidget(remove)
+        cancel = QPushButton("Cancel")
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.body.addLayout(row)
+
+    def _close(self, subtract):
+        self.subtract = subtract
+        self.accept()
 
 
 def material_grid(counts, kind, covered, on_click, crafted=None):
@@ -472,27 +530,35 @@ def home_order(tasks, details, weekday):
     return sorted(tasks, key=lambda task: not open_today(task))  # (a stable sort keeps the priority order)
 
 
-class WeaponPicker(Popup):
-    def __init__(self, weapons, parent=None):
-        super().__init__(parent, "Add weapon", 460, 600)
+class _Picker(SearchPopup):
+    """Search, then pick one item (self.chosen: its id)."""
+
+    def __init__(self, parent, placeholder, weapons=False):
+        super().__init__(parent, placeholder, weapons=weapons)
         self.chosen = None
-        self.search = _search_box("Search weapons…  (e.g. Homa, PJWS, EL)", self)
-        self.list = _IconList()
-        for w in sorted(weapons, key=lambda w: (-w.rarity, w.name)):
-            self.list.add(f"{w.name}\n{_stars(w.rarity)}  {gamedata.weapon_type_name(w.type)}", w.icon, w.id, rarity=w.rarity)
-        self.search.textChanged.connect(self.list.filter)
-        self.list.itemDoubleClicked.connect(lambda _: self.accept())
-        self.body.addWidget(self.search)
-        self.body.addWidget(self.list, 1)
-        self.body.addWidget(_buttons(self, "Choose"))
-        self.search.setFocus()
 
     def accept(self):
-        item = self.list.currentItem()
-        if item is None or item.isHidden():
+        item = self.picked()
+        if item is None:
             return
         self.chosen = item.data(Qt.UserRole)
         super().accept()
+
+
+class WeaponPicker(_Picker):
+    def __init__(self, weapons, parent=None):
+        super().__init__(parent, "Add weapon: search weapons…  (e.g. Homa, PJWS, EL, Nefer sig)", weapons=True)
+        for w in sorted(weapons, key=lambda w: (-w.rarity, w.name)):
+            self.list.add(f"{w.name}\n{_stars(w.rarity)}  {gamedata.weapon_type_name(w.type)}", w.icon, w.id, rarity=w.rarity)
+
+
+def talent_boosts(boosts, constellation):
+    """[levels added to Normal Attack, Skill, Burst] at a constellation (boosts: materials.constellation_boosts)."""
+    added = [0, 0, 0]
+    for cons, (talent, levels) in boosts.items():
+        if constellation >= cons:
+            added[talent] += levels
+    return added
 
 
 class GoalDialog(Popup):
@@ -512,10 +578,18 @@ class GoalDialog(Popup):
             grid.addWidget(head, 0, col)
         self.level = self._pair(grid, 1, "Level", labels, task["level"])
         self.talents = []
+        self.cons = None
         if talents:
             for n, name in enumerate(materials.TALENT_NAMES):
                 self.talents.append(self._pair(grid, n + 2, name, [str(i) for i in range(1, 11)],
                                                [x - 1 for x in task["talents"][n]]))
+            # the constellation: C3 and C5 add 3 levels to a talent, shown on the card (the materials don't change)
+            grid.addWidget(QLabel("Constellation"), 5, 0)
+            self.cons = QComboBox()
+            self.cons.addItems([f"C{n}" for n in range(7)])
+            self.cons.setCurrentIndex(task.get("constellation") or 0)
+            self.cons.setToolTip("C3 and C5 each raise a talent by 3 (shown highlighted on the card)")
+            grid.addWidget(self.cons, 5, 1)
         self.body.addLayout(grid)
         self.body.addSpacing(6)
         self.body.addWidget(_buttons(self, "Save"))
@@ -542,6 +616,9 @@ class GoalDialog(Popup):
         level = [self.level[0].currentIndex(), self.level[1].currentIndex()]
         talents = [[a.currentIndex() + 1, b.currentIndex() + 1] for a, b in self.talents]
         return level, talents
+
+    def constellation(self):
+        return self.cons.currentIndex() if self.cons else 0
 
 
 class ReorderDialog(Popup):
@@ -575,61 +652,136 @@ class ReorderDialog(Popup):
 NOTE_PICTURE = 56  # a note's pictures
 
 
-class MaterialPicker(Popup):
-    """Type to search, then pick a material (for a note's pictures)."""
+class MaterialPicker(_Picker):
+    """Search, then pick a material (for a note's pictures)."""
 
     def __init__(self, parent=None):
-        super().__init__(parent, "Add material", 460, 600)
-        self.chosen = None
-        self.search = _search_box("Search materials…  (e.g. Diligence, Agnidus, Crown)", self)
-        self.list = _IconList()
+        super().__init__(parent, "Add material: search materials…  (e.g. Diligence, Agnidus, Crown)")
         for item_id, item in sorted(materials.items().items(), key=lambda pair: (pair[1]["name"], pair[0])):
             if item.get("type") in MATERIAL_TYPES or str(item.get("type")).startswith("localSpecialty"):
                 self.list.add(f"{item['name']}\n{_stars(item.get('rank', 1))}", materials.icon_url(item_id), item_id,
                               rarity=item.get("rank", 1))
-        self.search.textChanged.connect(self.list.filter)
-        self.list.itemDoubleClicked.connect(lambda _: self.accept())
-        self.body.addWidget(self.search)
-        self.body.addWidget(self.list, 1)
-        self.body.addWidget(_buttons(self, "Choose"))
-        self.search.setFocus()
-
-    def accept(self):
-        item = self.list.currentItem()
-        if item is None or item.isHidden():
-            return
-        self.chosen = item.data(Qt.UserRole)
-        super().accept()
 
 
-class ArtifactPicker(Popup):
-    """Type to search, then pick an artifact set (for a note's pictures)."""
+class ArtifactPicker(_Picker):
+    """Search, then pick an artifact set (for a note's pictures)."""
 
     def __init__(self, artifacts, parent=None):
-        super().__init__(parent, "Add artifact", 460, 600)
-        self.chosen = None
-        self.search = _search_box("Search artifact sets…  (e.g. Emblem, Codex, NO)", self)
-        self.list = _IconList()
+        super().__init__(parent, "Add artifact: search artifact sets…  (e.g. Emblem, Codex, NO)")
         for a in sorted(artifacts, key=lambda a: (-a.rarity, a.name)):
             self.list.add(f"{a.name}\n{_stars(a.rarity)}", a.icon, a.id, rarity=a.rarity)
-        self.search.textChanged.connect(self.list.filter)
-        self.list.itemDoubleClicked.connect(lambda _: self.accept())
-        self.body.addWidget(self.search)
-        self.body.addWidget(self.list, 1)
-        self.body.addWidget(_buttons(self, "Choose"))
-        self.search.setFocus()
-
-    def accept(self):
-        item = self.list.currentItem()
-        if item is None or item.isHidden():
-            return
-        self.chosen = item.data(Qt.UserRole)
-        super().accept()
 
 
 MATERIAL_TYPES = {"commonCurrency", "characterEXPMaterial", "weaponEnhancementMaterial", "characterLevelUpMaterial",
                   "characterAscensionMaterial", "characterTalentMaterial", "characterandWeaponEnhancementMaterial",
                   "weaponAscensionMaterial"}  # (and local specialties: "localSpecialty…")
+
+
+INVENTORY_SHOWN = 60  # the most materials the inventory popup lists at once (search to find others)
+
+
+class AllInventoryDialog(Popup):
+    """Everything you've entered as owned, and any other material by search, each with an amount box. Clear all
+    empties it (after asking); Done saves."""
+
+    def __init__(self, owned, parent=None):
+        from PySide6.QtWidgets import QLineEdit
+
+        super().__init__(parent, "Inventory", 780, 640)
+        self.amounts = {int(k): v for k, v in owned.items() if v}  # material -> how many (what Done saves)
+        self.levelling = [i for i in materials.sort_items(list(materials.items()))
+                          if (materials.items()[i].get("type") in MATERIAL_TYPES
+                              or str(materials.items()[i].get("type")).startswith("localSpecialty"))]
+        bar = QHBoxLayout()
+        self.search = QLineEdit(placeholderText="Search any material…  (e.g. Diligence, Agnidus, Mora)")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _: self._show())
+        bar.addWidget(self.search, 1)
+        clear = QPushButton("Clear all")
+        clear.setObjectName("DeleteRun")
+        clear.setCursor(Qt.PointingHandCursor)
+        clear.setAutoDefault(False)
+        clear.setToolTip("Set every material you've entered back to 0")
+        clear.clicked.connect(self._clear)
+        bar.addWidget(clear)
+        self.body.addLayout(bar)
+        self.note = _muted("")
+        self.body.addWidget(self.note)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        host = QWidget()
+        self.flow = FlowLayout(host, spacing=10)
+        scroll.setWidget(host)
+        self.body.addWidget(scroll, 1)
+        self.body.addWidget(_buttons(self, "Done", "Cancel"))
+        self._show()
+        self.search.setFocus()
+
+    def _show(self):
+        from search import matches
+
+        clear_layout(self.flow)
+        text = self.search.text().strip()
+        if text:
+            found = [i for i in self.levelling if matches(text, materials.name(i))]
+        else:  # what you have
+            found = [i for i in self.levelling if self.amounts.get(i)]
+        self.note.setText(
+            (f"{len(found)} found" + (f", the first {INVENTORY_SHOWN} shown: search more closely" if len(found) > INVENTORY_SHOWN else ""))
+            if text else "Your materials. Search to add any other." if found
+            else "Nothing entered yet. Search for a material to add it.")
+        for item_id in found[:INVENTORY_SHOWN]:
+            self.flow.addWidget(self._cell(item_id))
+
+    def _cell(self, item_id):
+        from PySide6.QtWidgets import QSpinBox
+
+        cell = QWidget()
+        cell.setFixedWidth(INVENTORY_ICON + 30)
+        v = QVBoxLayout(cell)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(3)
+        rank = (materials.items().get(item_id) or {}).get("rank", 1)
+        pic = QLabel()
+        pic.setFixedSize(INVENTORY_ICON, INVENTORY_ICON)
+        url = materials.icon_url(item_id)
+        if url:
+            gamedata.load_pixmap(url, lambda pm, pic=pic: pm and pic.setPixmap(
+                _scaled_card(card_pixmap(pm, None, rank, INVENTORY_ICON))))
+        v.addWidget(pic, 0, Qt.AlignHCenter)
+        name = QLabel(materials.name(item_id))
+        name.setObjectName("InventoryName")
+        name.setWordWrap(True)
+        name.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        name.setFixedWidth(INVENTORY_ICON + 30)
+        name.ensurePolished()
+        name.setFixedHeight(name.heightForWidth(name.width()))
+        v.addWidget(name)
+        box = QSpinBox()
+        box.setObjectName("InventoryBox")
+        box.setRange(0, 999_999_999)
+        box.setAlignment(Qt.AlignCenter)
+        box.setFixedWidth(INVENTORY_ICON + 24)
+        box.setValue(self.amounts.get(item_id, 0))
+        box.valueChanged.connect(lambda n, i=item_id: self.amounts.__setitem__(i, n))
+        v.addWidget(box, 0, Qt.AlignHCenter)
+        v.addStretch()
+        return cell
+
+    def _clear(self):
+        if not any(self.amounts.values()):
+            return
+        if confirm(self, "Clear all", "Set every material you've entered back to 0? (Saved when you press Done.)",
+                   "Clear all"):
+            self.amounts = {}
+            self.search.clear()
+            self._show()
+
+    def values(self):
+        """{material id (str): how many}, without the zeros."""
+        return {str(i): n for i, n in self.amounts.items() if n}
 
 
 def picture_info(index, picture):
@@ -784,6 +936,11 @@ class TodoPage(QWidget):
             btn.clicked.connect(slot)
             bar.addWidget(btn)
         bar.addStretch()
+        inventory = QPushButton("Inventory")
+        inventory.setCursor(Qt.PointingHandCursor)
+        inventory.setToolTip("Every material you've entered, and any other by search (Clear all is in there too)")
+        inventory.clicked.connect(self._open_inventory)
+        bar.addWidget(inventory)
         reorder = QPushButton("↕  Reorder")
         reorder.setCursor(Qt.PointingHandCursor)
         reorder.setToolTip("Drag and drop the goals into priority order (the top three show on Home)")
@@ -839,7 +996,7 @@ class TodoPage(QWidget):
     def top_tasks(self, n=3):
         """[(task, info, goal text, detail)] for Home: the first n in Home's order."""
         out = []
-        for task in home_order(self.tasks, self.details, self.weekday()):
+        for task in home_order([t for t in self.tasks if not t.get("paused")], self.details, self.weekday()):
             if task["kind"] == "note":  # its first picture (a Dull Blade without one), its first line of text
                 info = self._note_info(task)
                 if info:
@@ -875,24 +1032,39 @@ class TodoPage(QWidget):
                 self._load(task)
         self._render()
 
+    def _render_soon(self):
+        """Redraw (and tell Home) once the goals that are loading have had a moment to arrive together."""
+        if getattr(self, "_render_due", False):
+            return
+        self._render_due = True
+
+        def go():
+            self._render_due = False
+            self._render()
+            self.changed.emit()
+
+        QTimer.singleShot(RENDER_BATCH_MS, go)
+
     def _load(self, task):
         info = self._info(task)
         rarity = getattr(info, "rarity", 4)
 
         def work(task=task):
+            boosts = {}
             if task["kind"] == "character":
-                steps = materials.level_steps(materials.character(task["item"]))
+                detail = materials.character(task["item"])
+                steps = materials.level_steps(detail)
                 costs = materials.character_costs(task["item"], *task["level"], task["talents"])
+                boosts = materials.constellation_boosts(detail)
             else:
                 steps = materials.level_steps(materials.weapon(task["item"]))
                 costs = materials.weapon_costs(task["item"], rarity, *task["level"])
             materials.domains()
-            return {"steps": steps, "costs": costs, "days": materials.domain_days(costs)}
+            return {"steps": steps, "costs": costs, "days": materials.domain_days(costs), "boosts": boosts}
 
         def done(result, error, task_id=task["id"]):
             self.details[task_id] = result or {"error": str(error)}
-            self._render()
-            self.changed.emit()
+            self._render_soon()  # (several goals loading together: drawn once, not once per goal)
             if result:  # which gems its bosses drop, for the inventory popup (a download the first time)
                 bosses = boss_materials(materials.total(result["costs"]))
                 gamedata.run_async(lambda: [materials.boss_drops(b) for b in bosses], lambda *_: None)
@@ -951,17 +1123,23 @@ class TodoPage(QWidget):
 
         def work():
             detail = materials.character(item_id) if kind == "character" else materials.weapon(item_id)
-            return materials.level_steps(detail)
+            boosts = materials.constellation_boosts(detail) if kind == "character" else {}
+            return materials.level_steps(detail), boosts
 
-        def done(steps, error):
+        def done(result, error):
+            steps, boosts = result or (None, {})
             if error or not steps:
                 self.message.emit(f"Couldn't read the level-up data: {error}")
                 return
             self.message.emit("")
-            build = self.store.my_build(item_id) if kind == "character" else None
-            talents = [[(build or {}).get(f"talent{n}") or 1, 10] for n in (1, 2, 3)]
+            build = (self.store.my_build(item_id) or {}) if kind == "character" else {}
+            constellation = build.get("constellation") or 0
+            # the goal counts the levels you raise: saved talents are base levels (before they were converted,
+            # a build's talents included the constellation's levels: 13 at C3)
+            added = [0, 0, 0] if gamedata.TALENTS["base"] else talent_boosts(boosts, constellation)
+            talents = [[max(1, min(10, (build.get(f"talent{n + 1}") or 1) - added[n])), 10] for n in range(3)]
             task = {"id": uuid.uuid4().hex, "kind": kind, "item": item_id, "level": [0, len(steps) - 1],
-                    "talents": talents if kind == "character" else []}
+                    "talents": talents if kind == "character" else [], "constellation": constellation}
             if self._edit(task, steps):
                 self.tasks.append(task)
                 self._save()
@@ -979,6 +1157,7 @@ class TodoPage(QWidget):
         task["level"], talents = dialog.values()
         if task["kind"] == "character":
             task["talents"] = talents
+            task["constellation"] = dialog.constellation()
         return True
 
     def _edit_existing(self, task):
@@ -998,14 +1177,21 @@ class TodoPage(QWidget):
             self._load(task)
 
     def _finish(self, task):
+        """Remove/Done: take the goal off the list, and (if asked) the materials it needs out of the inventory."""
         name = self._task_name(task)
-        if not confirm(self, "Done", f"Mark {name} as done and take it off the To Do List?", "Done"):
+        need = materials.total((self.details.get(task["id"]) or {}).get("costs") or {})
+        dialog = FinishDialog(name, bool(need) and task["kind"] != "note", self)
+        if not dialog.exec():
             return
+        if dialog.subtract:
+            owned = self.store.get_setting(OWNED_KEY, {}) or {}
+            self.store.set_setting(OWNED_KEY, spend(owned, need))
         self.tasks = [t for t in self.tasks if t["id"] != task["id"]]
         self.details.pop(task["id"], None)
         self._save()
         self._render()
-        self.message.emit(f"{name}: done")
+        self.message.emit(f"{name}: done, materials taken from your inventory" if dialog.subtract
+                          else f"{name}: removed")
 
     def _reorder(self):
         if len(self.tasks) < 2:
@@ -1028,7 +1214,18 @@ class TodoPage(QWidget):
             self._render()
 
     # ----- drawing -----
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, "_render_pending", False):
+            self._render()
+
     def _render(self):
+        # off screen it's only noted (drawn when the page is shown): while the goals loaded at startup it was
+        # drawn three times over, unseen, for 2.6s
+        if not self.isVisible():
+            self._render_pending = True
+            return
+        self._render_pending = False
         # rebuilt unseen and put back where it was scrolled to (it used to flash a one-column list)
         bars = [self.list_scroll.verticalScrollBar(), self.summary_scroll.verticalScrollBar()]
         scrolled = [bar.value() for bar in bars]
@@ -1132,10 +1329,14 @@ class TodoPage(QWidget):
         if steps:
             row = _goal_row(goals, row, materials.step_label(steps, a), materials.step_label(steps, b), "")
         if task["kind"] == "character":
-            goals.addWidget(_goal_heading("Talents"), row, 0, 1, 4)
+            cons = task.get("constellation") or 0
+            goals.addWidget(_goal_heading(f"Talents  ·  C{cons}" if cons else "Talents"), row, 0, 1, 4)
             row += 1
-            for label, (x, y) in zip(("Attack", "Skill", "Burst"), task.get("talents") or []):
-                row = _goal_row(goals, row, str(x), str(y), label)
+            # with C3 / C5, the boosted talent shows its levels with the +3 (highlighted)
+            added = talent_boosts(detail.get("boosts") or {}, cons)
+            for label, (x, y), plus in zip(("Attack", "Skill", "Burst"), task.get("talents") or [], added):
+                row = _goal_row(goals, row, str(x + plus), str(y + plus), label,
+                                boosted=f"+{plus} from your constellation" if plus else None)
         goals.setRowStretch(row, 1)
         body.addLayout(goals)
         body.addStretch()
@@ -1175,14 +1376,42 @@ class TodoPage(QWidget):
         edit = QPushButton("Edit")
         edit.setCursor(Qt.PointingHandCursor)
         edit.clicked.connect(lambda _=False, t=task: self._edit_existing(t))
-        done = QPushButton("\u2713  Done")
+        paused = bool(task.get("paused"))
+        pause = QPushButton("Resume" if paused else "Pause")
+        pause.setCursor(Qt.PointingHandCursor)
+        pause.setToolTip("Count this goal's materials again" if paused else
+                         "Set this goal aside: its materials leave the totals until you resume it")
+        pause.clicked.connect(lambda _=False, t=task: self._toggle_pause(t))
+        done = QPushButton("Remove/Done")
         done.setCursor(Qt.PointingHandCursor)
-        done.setToolTip("Finished: take it off the list")
+        done.setToolTip("Take it off the list")
         done.clicked.connect(lambda _=False, t=task: self._finish(t))
         buttons.addWidget(edit)
+        buttons.addWidget(pause)
         buttons.addWidget(done)
         v.addLayout(buttons)
+        if paused:  # dimmed, and marked on its band
+            from PySide6.QtWidgets import QGraphicsOpacityEffect
+
+            fade = QGraphicsOpacityEffect(card)
+            fade.setOpacity(PAUSED_OPACITY)
+            card.setGraphicsEffect(fade)
+            rank.setText(f"#{n}  \u00b7  PAUSED")
         return card
+
+    def _open_inventory(self):
+        dialog = AllInventoryDialog(self.store.get_setting(OWNED_KEY, {}) or {}, self)
+        if dialog.exec():
+            self.store.set_setting(OWNED_KEY, dialog.values())
+            self._render()
+
+    def _toggle_pause(self, task):
+        task["paused"] = not task.get("paused")
+        if not task["paused"]:
+            task.pop("paused")
+        self._save()
+        self._render()
+        self.message.emit(f"{self._task_name(task)}: " + ("paused" if task.get("paused") else "resumed"))
 
     def _note_card(self, n, task):
         """A note's card: its title on a band, its text, its pictures, Edit and Done (in the goals' priority order)."""
@@ -1244,9 +1473,9 @@ class TodoPage(QWidget):
         edit = QPushButton("Edit")
         edit.setCursor(Qt.PointingHandCursor)
         edit.clicked.connect(lambda _=False, t=task: self._edit_existing(t))
-        done = QPushButton("✓  Done")
+        done = QPushButton("Remove/Done")
         done.setCursor(Qt.PointingHandCursor)
-        done.setToolTip("Finished: take it off the list")
+        done.setToolTip("Take it off the list (and, if it's done, take the materials it used from your inventory)")
         done.clicked.connect(lambda _=False, t=task: self._finish(t))
         buttons.addWidget(edit)
         buttons.addWidget(done)
@@ -1258,6 +1487,8 @@ class TodoPage(QWidget):
         total = {}
         needed_domains = {}
         for task in self.tasks:
+            if task.get("paused"):  # left out of the totals (and today's domains) until it's resumed
+                continue
             detail = self.details.get(task["id"]) or {}
             for item_id, count in materials.total(detail.get("costs") or {}).items():
                 total[item_id] = total.get(item_id, 0) + count
@@ -1322,11 +1553,15 @@ def _goal_heading(text):
     return label
 
 
-def _goal_row(grid, row, start, end, what):
-    """"1  →  90" (and what it is: Attack, Skill, Burst) in the card's goals; returns the next row."""
+def _goal_row(grid, row, start, end, what, boosted=None):
+    """"1  →  90" (and what it is: Attack, Skill, Burst) in the card's goals; returns the next row. boosted: why
+    the numbers include a constellation's levels (they're highlighted)."""
     for col, text, name in ((0, start, "GoalValue"), (1, "\u2192", "GoalArrow"), (2, end, "GoalValue"), (3, what, "GoalWhat")):
         label = QLabel(text)
         label.setObjectName(name)
+        if boosted and name == "GoalValue":
+            label.setProperty("boosted", "true")
+            label.setToolTip(boosted)
         grid.addWidget(label, row, col)
     grid.setColumnStretch(3, 1)
     return row + 1

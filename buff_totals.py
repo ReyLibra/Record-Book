@@ -583,6 +583,10 @@ OVERRIDES = {
     "Sucrose": {"Hexerei": "+5.71428% DMG Bonus, plus +7.14285% DMG Bonus for Hexerei characters",
                 "C6": "+20% Elemental DMG Bonus, plus +8.57142% for Hexerei characters"},
     "Varka": {"C4": "+20% Anemo & corresponding Elemental DMG Bonus"},
+    "Valeriy": {"A4": "+0.9% of ATK as Stellar-Conduct DMG per Impact Momentum point consumed in Radiance "
+                      "(+0.3% as Electro DMG outside it) (Quills)",
+                "C6": "+10% CRIT Rate for Electro DMG against opponents his Charged Attack / Burst shells hit "
+                      "(+40% CRIT DMG too if it's Stellar-Conduct DMG)"},
     "Yun Jin": {"Q": lambda c6: f"+{68 if c6 else 58}% of DEF as Normal Attack DMG (Quills)",
                 "A4": "+11.5% of DEF as Normal Attack DMG Bonus (with 4 Elemental Types)"},
     "Baizhu": {"A4": "+100% Bloom-related reactions & Burning DMG, +40% Aggravate & Spread DMG Bonus (additive DMG), "

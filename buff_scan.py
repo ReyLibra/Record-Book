@@ -11,7 +11,7 @@ import re
 import gamedata
 
 # bump when the scanner changes, so saved results are read again from the kits
-VERSION = 27
+VERSION = 29
 # {character: [(source, how its line starts)]}: buffs only the character gets, though the kit text reads like a
 # team buff (Razor's C1 is his own DMG; Linnea's C6 doubles her own Field Catalog use)
 SELF_ONLY = {
@@ -264,6 +264,8 @@ def _who(s, names, types, term_who=None):
 
 
 def _condition(paragraph_before, s):
+    if re.search(r"\bnot in the radiance", s, re.I):  # the case without the state (Valeriy's Offensive Directive)
+        return ""
     text = (paragraph_before + " " + s).lower()
     if "ascendant gleam" in text:
         return ASCENDANT
@@ -277,6 +279,16 @@ def _condition(paragraph_before, s):
     if re.search(r"when all (characters|party members) in the party|elemental types in the party|party (contains|has)", text):
         return "Depends on party elements"
     return ""
+
+
+# a passive's amount for an effect explained elsewhere: "each point … increases this DMG Bonus by 0.9%…"
+_PER_AMOUNT = re.compile(r"\b(each|every|per) (point|stack)\b|\bthis (dmg )?bonus\b", re.I)
+
+
+def _state(text):
+    """Which Radiance case a line is about: "in", "not", or None (it doesn't say)."""
+    t = text.lower()
+    return "not" if "not in the radiance" in t else "in" if "in the radiance" in t else None
 
 
 def _source(label, talent_type_level):
@@ -344,6 +356,20 @@ def _list_entries(source, sentences, start, names, values):
     return (source, tags, who, text, _condition("", intro), ""), end
 
 
+# "…and opponents they hit have the CRIT Rate of Electro DMG they take increased by 10% for 7s": a buff to anyone's
+# DMG against them, inside a sentence that's otherwise about the character's own attacks
+_MARKED_FOES = re.compile(r"\b(opponents|enemies) (they|it|that) hits? (have|has|will have) the "
+                          r"[^.]{0,60}?\b(they|it) takes? (is |are )?(increased|decreased)[^.]*")
+def _crit_only(types, s):
+    """Without "dmg" where the only thing increased is CRIT Rate / CRIT DMG ("the CRIT Rate of Electro DMG they take
+    increased", "that DMG instance's CRIT DMG is also increased"): the DMG there is what the CRIT applies to."""
+    if "crit" in types and re.search(r"crit (rate|dmg)\b[^.]{0,40}?\b(is |are )?(also )?increased", s):
+        return [t for t in types if t != "dmg"]
+    return types
+
+
+# a line about something that isn't a buff (a shield, healing, energy): a limit after it is that thing's limit
+_OTHER_TOPIC = re.compile(r"\b(shields?|dmg absorption|heal(s|ing|ed)?|elemental energy|stamina)\b")
 _LEVEL_UP = re.compile(r"Increases the Level of (?:the )?(?:Elemental (?:Skill|Burst) )?(.+?) by 3", re.I)
 # a limit or "per point" detail of the line before: added to that entry rather than listed on its own
 _CAP = re.compile(r"\b(maximum|max\b|cannot exceed|up to)\b(?:[^.]|\.\d)*\b(this way|this manner)\b"
@@ -396,6 +422,9 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
     context = None  # who the section's last sentences were about ("…grants all nearby party members X. X: …")
     own_before = None  # the last of the character's own buffs in this section (sentence, types)
     sentences = _sentences(text)
+    # a limit only belongs to the buff it follows: once the text has moved on to something else ("Additionally,
+    # while protected by a Supercharged Shield…"), "Up to 20 … in this way" is that other thing's limit
+    moved_on = False
     # Quills are flat DMG used up from a limited number of stacks or uses (Shenhe's Icy Quills, Yun Jin's
     # Flying Cloud Flag Formation): only where this part of the kit counts them out
     spent = bool(_SPENT.search(text))
@@ -419,7 +448,8 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
             continue  # a stacking rule, not a buff
         # a limit on the line before ("You can gain a maximum of 250 Elemental Mastery in this manner."):
         # part of that entry, not a buff of its own
-        if entries and _CAP.search(s) and entries[-1][0] == source and not _has(s, TEAM + OTHERS + ACTIVE_NAMED):
+        if (entries and _CAP.search(s) and entries[-1][0] == source and not moved_on
+                and not _has(s, TEAM + OTHERS + ACTIVE_NAMED)):
             last = entries[-1]
             tags = last[1]
             # the detail can say what kind of increase it is: "Increase in DMG is based on Illuga's Elemental
@@ -441,6 +471,18 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
         if "quills" in types and not spent and not any(t in s for t in spent_terms):
             # flat DMG that isn't used up (Faruzan's Hurricane Guard, every 0.8s) is a plain DMG increase
             types = list(dict.fromkeys("dmg" if t == "quills" else t for t in types))
+        # the character's own attacks made stronger, "and opponents they hit have the CRIT Rate of Electro DMG they
+        # take increased by 10%" (Valeriy's C6): that second part is for everyone hitting those opponents
+        marked = _MARKED_FOES.search(s)
+        if marked and re.search(r"\d", marked.group(0)):
+            clause_types = _crit_only([t for t in _types(marked.group(0), table_values=bool(values)) if t != "quills"],
+                                      marked.group(0))
+            if clause_types:
+                tags = " ".join(dict.fromkeys(clause_types + _elements(marked.group(0))))
+                entries.append((source, tags, "team", sentence, _condition(paragraph, sentence), ""))
+                moved_on = False
+                paragraph = paragraph + " " + sentence
+                continue
         own_skill = _own_skill_dmg(s, own_names, strict=True) or (
             _own_skill_dmg(s, own_names) and not _has(s, TEAM + OTHERS + ACTIVE_NAMED))
         if own_skill:
@@ -473,10 +515,11 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
         # state, they will deal an additional 9% DMG"): part of that entry
         if (types and not who and not own and entries and entries[-1][0] == source and entries[-1][2] != "enemy"
                 and re.search(r"\b(said|such|that|these|those|the) characters?\b|\bthey\b|\btheir\b"
-                              r"|characters? affected by the (aforementioned|above)", s)
+                              r"|characters? affected by the (aforementioned|above)"
+                              r"|\bthat dmg instance\b|\bthe [\w-]+ dmg taken\b", s)
                 and not _has(s, ENEMY)):
             last = entries[-1]
-            tags = " ".join(dict.fromkeys(last[1].split() + types + _elements(s)))
+            tags = " ".join(dict.fromkeys(last[1].split() + _crit_only(types, s) + _elements(s)))
             entries[-1] = (last[0], tags, last[2], _append(last[3], sentence, values)) + last[4:]
             continue
         if types and who:
@@ -485,6 +528,9 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
             tags = " ".join(dict.fromkeys(types + elements))
             line = sentence + (f" ({values})" if values else "")
             entries.append((source, tags, who, line, _condition(paragraph, sentence), ""))
+            moved_on = False
+        elif entries and _OTHER_TOPIC.search(s):
+            moved_on = True
         probe = _who(s, names, ["atk"])
         enhanced = term if term and re.search(r"\benhance", s) else None
         # (opponents only named in the "when … hits an opponent," trigger don't make the list theirs)
@@ -684,6 +730,15 @@ def scan_character(char_id, name):
                 who = "team" if holders & {"others", "team"} and own_too else next(iter(holders), None)
                 # this part's own sentence ("…she also obtains 4 stacks of Marvelous Splendor"), then what it does
                 found = [(e[0], e[1], who or e[2], f"{' '.join(giving)}\n{term}: {e[3]}", *e[4:]) for e in found]
+                # this part's own amounts for that effect ("·In the Radiance: Stellar-Conduct state: Each point
+                # of Impact Momentum consumed increases this DMG Bonus by … 0.9% of Valeriy's ATK"), each
+                # with the entry for the same case
+                amounts = [x for x in _sentences(plain) if x not in giving and re.search(r"\d", x)
+                           and _PER_AMOUNT.search(x)]
+                if amounts:
+                    found = [(e[0], e[1], e[2], e[3] + "".join(
+                        f"\n{sname}: {x}" for x in amounts if _state(x) in (None, _state(e[3].split("\n", 1)[-1]))),
+                        *e[4:]) for e in found]
                 break
         own_bonus = any(re.search(rf"(dmg|reaction)[^.]{{0,60}}\b{re.escape(n)} deals|dealt by {re.escape(n)}\b", x)
                         for x in [_norm(y) for y in _sentences(gamedata.clean(raw))] for n in names)

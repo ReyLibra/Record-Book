@@ -178,4 +178,6 @@ class Preloader(QObject):
         window.raise_()
         window.activateWindow()
         self.screen.close()
+        if hasattr(window, "revealed"):
+            window.revealed()  # (its background work waits for this)
         self.finished.emit()

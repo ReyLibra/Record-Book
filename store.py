@@ -258,6 +258,35 @@ class Store:
         row = self.conn.execute("SELECT * FROM support_builds WHERE char_id = ?", (char_id,)).fetchone()
         return dict(row) if row else mine
 
+    def convert_talents_to_base(self, boosts_at):
+        """Once: saved talent levels become base levels (the app adds constellation boosts when it shows them).
+        A talent a constellation raises that was saved above 10 had the boost in it already (entered the way the
+        game shows it: 13 at C3), so it comes off; 10 or under was the base level. boosts_at(char_id,
+        constellation) -> [levels added to Normal Attack, Skill, Burst]."""
+        def base(char_id, constellation, values):
+            added = boosts_at(char_id, constellation or 0)
+            return {f"talent{i + 1}": (v - plus if plus and (v or 1) > 10 else v)
+                    for i, (v, plus) in enumerate(zip(values, added))}
+
+        for table in ("characters", "my_builds"):
+            for row in self.conn.execute(f"SELECT * FROM {table}").fetchall():
+                new = base(row["char_id"], row["constellation"], (row["talent1"], row["talent2"], row["talent3"]))
+                self.conn.execute(f"UPDATE {table} SET talent1 = ?, talent2 = ?, talent3 = ? WHERE char_id = ?",
+                                  (new["talent1"], new["talent2"], new["talent3"], row["char_id"]))
+        # (teammates' remembered builds have no constellation: theirs from My Build / the record, else C0)
+        for row in self.conn.execute("SELECT * FROM support_builds").fetchall():
+            mine = self.my_build(row["char_id"]) or {}
+            new = base(row["char_id"], mine.get("constellation") or 0, (row["talent1"], row["talent2"], row["talent3"]))
+            self.conn.execute("UPDATE support_builds SET talent1 = ?, talent2 = ?, talent3 = ? WHERE char_id = ?",
+                              (new["talent1"], new["talent2"], new["talent3"], row["char_id"]))
+        for row in self.conn.execute("SELECT id, team FROM runs").fetchall():
+            team = json.loads(row["team"] or "[]")
+            for member in team:
+                member.update(base(member.get("char_id"), member.get("constellation") or 0,
+                                   [member.get(f"talent{i}") for i in (1, 2, 3)]))
+            self.conn.execute("UPDATE runs SET team = ? WHERE id = ?", (json.dumps(team), row["id"]))
+        self.conn.commit()
+
     # ---------- DPS ----------
     def best_run_id(self, char_id, mode=None):
         """The run with the highest DPS (the newest one on a tie), overall or for one mode, or None."""

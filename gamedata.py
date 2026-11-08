@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 
 from PySide6.QtCore import QObject, Signal
@@ -374,6 +375,64 @@ PASSIVE_CATEGORIES = ("Night Realm's Gift", "Moonsign Benediction", "Witch's Eve
 ACTIVE_LABELS = ("Normal Attack", "Elemental Skill", "Alternate Sprint", "Special Jump", "Elemental Burst")
 
 
+# ---------- constellation talent boosts ----------
+# Saved talent levels are the base ones (1-10); a constellation that raises a talent (C3 / C5: "Increases the
+# Level of <talent> by 3") adds its levels wherever they're shown.
+TALENT_BOOSTS = {}  # character id (str) -> {constellation (str "3"): [talent 0-2, levels]}; record_book keeps it saved
+TALENTS = {"base": False}  # base: the saved levels have been converted to base levels (until then they show as saved)
+# the ways a kit says it: "Increases the Level of Guide to Afterlife by 3", "Increases Elemental Skill Windbound
+# Execution Level by 3" (Varka), "Elemental Burst Memo: Survival Guide… increases by 3 Levels" (Linnea)
+_LEVEL_UP = (re.compile(r"Increases the Level of (.+?) by (\d+)", re.I),
+             re.compile(r"Increases (.+?) Level by (\d+)", re.I),
+             re.compile(r"^(.+?) increases by (\d+) Levels?", re.I | re.M))
+_TALENT_SLOT = {"Normal Attack": 0, "Elemental Skill": 1, "Elemental Burst": 2}
+
+
+def _talent_key(name):
+    return re.sub(r"^the ", "", re.sub(r"[^a-z0-9: ]", "", name.lower())).strip()
+
+
+def compute_talent_boosts(char_id):
+    """{constellation: [talent 0-2, levels]} from a character's kit (blocks: reads their detail)."""
+    detail = fetch_character_detail(char_id)
+    talents = real_talents(detail.talents)
+    slots = {_talent_key(clean(t.name)): _TALENT_SLOT[label] for t, label in zip(talents, talent_labels(talents))
+             if label in _TALENT_SLOT}
+    found = {}
+    for n, con in enumerate(detail.constellations, 1):
+        text = clean(con.description or "")
+        m = next((m for pattern in _LEVEL_UP if (m := pattern.search(text))), None)
+        if not m:
+            continue
+        said = re.sub(r"^the\s+(?=normal attack|elemental skill|elemental burst)", "", m.group(1).strip(), flags=re.I)
+        kind = re.match(r"(normal attack|elemental skill|elemental burst)\b", said, re.I)
+        if kind:  # it names the talent's kind: that's the one
+            slot = _TALENT_SLOT[kind.group(1).title()]
+        else:
+            key = _talent_key(said)
+            slot = slots.get(key, next((s for t, s in slots.items() if t.startswith(key) or key.startswith(t)), None))
+        if slot is not None:
+            found[str(n)] = [slot, int(m.group(2))]
+    return found
+
+
+def talent_boosts_at(char_id, constellation, always=False):
+    """[levels added to Normal Attack, Skill, Burst] at a constellation (always: even before the saved levels
+    are converted to base ones)."""
+    added = [0, 0, 0]
+    if TALENTS["base"] or always:
+        for cons, (slot, extra) in (TALENT_BOOSTS.get(str(char_id)) or {}).items():
+            if (constellation or 0) >= int(cons):
+                added[slot] += extra
+    return added
+
+
+def talent_levels(char_id, constellation, levels):
+    """(the levels to show, [whether each is raised by the constellation]) for saved talent levels."""
+    added = talent_boosts_at(char_id, constellation)
+    return [(lv or 1) + plus for lv, plus in zip(levels, added)], [bool(plus) for plus in added]
+
+
 _PARAM = re.compile(r"\{param(\d+):([A-Z0-9]+)\}")
 
 
@@ -456,6 +515,7 @@ class GameIndex:
     weapons: dict  # id -> WeaponInfo
     artifacts: dict  # id -> ArtifactInfo
     unreleased: set = field(default_factory=set)  # ids of the unreleased characters and weapons (unreleased.py)
+    signatures: dict = field(default_factory=dict)  # weapon id -> [names of the characters it's the signature of]
 
 
 # ---------- API ----------
@@ -501,9 +561,104 @@ def for_traveler(index, twin, keep=(), show_unreleased=False):
                     if (not c.name.startswith(hidden) and (show_unreleased or cid not in index.unreleased)) or kept(cid)},
         weapons={wid: w for wid, w in index.weapons.items()
                  if show_unreleased or wid not in index.unreleased or kept(wid)},
-        artifacts=index.artifacts,
+        artifacts={aid: a for aid, a in index.artifacts.items()
+                   if show_unreleased or aid not in index.unreleased or kept(aid)},
         unreleased=index.unreleased,
+        signatures=index.signatures,
     )
+
+
+# Signature weapons the changelog can't pair up: everyone from before 3.0 (Project Amber's changelog starts
+# there), and characters who came out together with two weapons of their type. Characters with no signature
+# weapon of their own (Jean, Diluc, Keqing, Mona, Qiqi, Klee, Ganyu, Aloy…) aren't listed.
+SIGNATURE_WEAPONS = {
+    "Venti": ["Elegy for the End", "The Daybreak Chronicles"],  # (his 6.2 upgrade came with a new one)
+    "Xiao": ["Primordial Jade Winged-Spear"],
+    "Zhongli": ["Vortex Vanquisher"],
+    "Tartaglia": ["Polar Star"],
+    "Albedo": ["Cinnabar Spindle"],
+    "Hu Tao": ["Staff of Homa"],
+    "Eula": ["Song of Broken Pines"],
+    "Kaedehara Kazuha": ["Freedom-Sworn"],
+    "Kamisato Ayaka": ["Mistsplitter Reforged"],
+    "Yoimiya": ["Thundering Pulse"],
+    "Raiden Shogun": ["Engulfing Lightning"],
+    "Sangonomiya Kokomi": ["Everlasting Moonglow"],
+    "Arataki Itto": ["Redhorn Stonethresher"],
+    "Shenhe": ["Calamity Queller"],
+    "Yae Miko": ["Kagura's Verity"],
+    "Kamisato Ayato": ["Haran Geppaku Futsu"],
+    "Yelan": ["Aqua Simulacra"],
+    "Neuvillette": ["Tome of the Eternal Flow"],
+    "Wriothesley": ["Cashflow Supervision"],
+    "Odette": ["Whitelake Frostfeather"],  # (7.0 also added Exaiphanes Blade; hers ran alongside her debut)
+}
+NEW_ERA = datetime(2022, 8, 20)  # version 3.0 (Aug 24, 2022), where Project Amber's changelog starts
+
+
+SIGNATURES = {}  # the latest index's signatures (weapon id -> character names), for every weapon search
+
+
+def _signatures(characters, weapons, changelog):
+    """{weapon id: [character names]} (a character can have more than one): SIGNATURE_WEAPONS; for everyone
+    from 3.0 on, the 5-star weapon of their type that their first version added (the changelog lists what each
+    version added); and for anyone a later version lists again (an upgrade, like Venti's in 6.2), a 5-star
+    weapon of their type that version added that no character new in it takes."""
+    by_name = {w.name: wid for wid, w in weapons.items()}
+    out = {}
+    claimed = set()
+    for name, names in SIGNATURE_WEAPONS.items():
+        for weapon in names:
+            if weapon in by_name:
+                out.setdefault(by_name[weapon], []).append(name)
+                claimed.add(by_name[weapon])
+    listed = {}  # character id -> every version that listed them (the first: their release)
+    for key, entry in (changelog or {}).items():
+        for item_id in (entry.get("items") or {}).get("avatar") or []:
+            try:
+                listed.setdefault(int(str(item_id).split("-")[0]), set()).add(int(key))
+            except ValueError:
+                continue
+    weapon_version = _release_order(changelog, "weapon")
+
+    def added(version, wtype):
+        return [wid for wid, w in weapons.items()
+                if w.rarity == 5 and w.type == wtype and weapon_version.get(wid) == version and wid not in claimed]
+
+    def give(wid, name):
+        if name not in out.setdefault(wid, []):
+            out[wid].append(name)
+
+    eligible = {}
+    for cid, c in characters.items():
+        try:
+            versions = listed.get(int(cid))
+        except (TypeError, ValueError):
+            continue
+        if c.rarity >= 5 and versions and "(" not in c.name:
+            eligible[cid] = (c, versions)
+    # first: each new character takes the weapon of their type their version added
+    new_in = {}  # (version, weapon type) -> weapons taken by characters new in that version
+    for cid, (c, versions) in eligible.items():
+        released = c.release.replace(tzinfo=None) if isinstance(c.release, datetime) else None
+        if c.name in SIGNATURE_WEAPONS or not released or released < NEW_ERA:
+            continue
+        first = min(versions)
+        for wid in added(first, c.weapon_type):
+            give(wid, c.name)
+            new_in.setdefault((first, c.weapon_type), set()).add(wid)
+    # then upgrades: a later listing of a character with a weapon of their type nobody new took (for anyone from
+    # before 3.0, every listing is a later one: the changelog starts at 3.0, so their first is already an update)
+    for cid, (c, versions) in eligible.items():
+        released = c.release.replace(tzinfo=None) if isinstance(c.release, datetime) else None
+        launch = min(versions) if released and released >= NEW_ERA else None
+        for version in sorted(versions - {launch}):
+            for wid in added(version, c.weapon_type):
+                if wid not in new_in.get((version, c.weapon_type), set()) and not out.get(wid):
+                    give(wid, c.name)
+    SIGNATURES.clear()
+    SIGNATURES.update(out)
+    return out
 
 
 def fetch_index():
@@ -536,8 +691,15 @@ def fetch_index():
         for w in weapons
         if w.id < 100000
     }
-    # unreleased characters and weapons (shown when the nav's Unreleased toggle is on); the app works
-    # without them if that site is down
+    artifact_infos = {
+        a.id: ArtifactInfo(
+            a.id, a.name, max(a.rarity_list), a.icon, [clean(x.effect) for x in a.affix_list],
+            (artifact_order.get(a.id, 0), a.id),
+        )
+        for a in artifacts
+    }
+    # unreleased characters, weapons and artifact sets (shown when the nav's Unreleased toggle is on); the app
+    # works without them if that site is down
     unreleased_ids = set()
     try:
         import unreleased
@@ -552,6 +714,12 @@ def fetch_index():
         characters.update(new_chars)
         weapon_infos.update(new_weapons)
         unreleased_ids = set(new_chars) | set(new_weapons)
+        try:
+            new_sets = unreleased.fetch_artifacts(set(artifact_infos), {a.name for a in artifact_infos.values()})
+            artifact_infos.update(new_sets)
+            unreleased_ids |= set(new_sets)
+        except Exception:
+            pass
     except Exception:
         pass
     return GameIndex(
@@ -560,14 +728,9 @@ def fetch_index():
         # id's running number, which the game assigns in release order within a weapon type and rarity.
         # Six-digit ids are weapon skins (e.g. "Serpent Devourer", "Exaiphanes Blade" 390002), not weapons.
         weapons=weapon_infos,
-        artifacts={
-            a.id: ArtifactInfo(
-                a.id, a.name, max(a.rarity_list), a.icon, [clean(x.effect) for x in a.affix_list],
-                (artifact_order.get(a.id, 0), a.id),
-            )
-            for a in artifacts
-        },
+        artifacts=artifact_infos,
         unreleased=unreleased_ids,
+        signatures=_signatures(characters, weapon_infos, log),
     )
 
 
@@ -596,6 +759,10 @@ def fetch_weapon_detail(weapon_id):
 
 @lru_cache(maxsize=None)
 def fetch_artifact_detail(set_id):
+    import unreleased
+
+    if unreleased.is_artifact(set_id):
+        return unreleased.artifact_detail(set_id)
     return _run(lambda api: api.fetch_artifact_set_detail(int(set_id)))
 
 
@@ -680,13 +847,17 @@ WISH_LIST_URL = ("https://genshin-impact.fandom.com/api.php?action=parse&page=Wi
 
 def fetch_wish_art():
     """The current wishes' banner pictures from the Genshin wiki (Fandom's Wish/List, its newest phase), as
-    [{"title", "image", "kind": 'character' / 'weapon' / 'chronicled'}] in the wiki's order."""
+    [{"title", "image", "kind": 'character' / 'weapon' / 'chronicled', "date": 'YYYY-MM-DD' or ""}] in the
+    wiki's order (the date is in each picture's name: when that wish started)."""
     import json
 
     req = urllib.request.Request(WISH_LIST_URL, headers={"User-Agent": "RecordBook/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         page = json.load(resp)["parse"]["text"]["*"]
-    start = page.find("Event Wishes")
+    # from the "Current" section (the page's contents table before it has headings of its own, which read as
+    # phases and stopped the search before the banners); the older layout's "Event Wishes" otherwise
+    start = page.find('id="Current"')
+    start = start if start >= 0 else page.find("Event Wishes")
     rows = re.findall(r"<tr>(.*?)</tr>", page[start:], re.S)
     found, phases = [], 0
     for row in rows:
@@ -709,7 +880,8 @@ def fetch_wish_art():
             image = re.sub(r"/scale-to-width-down/\d+", "/scale-to-width-down/640", html.unescape(src))
             image += "&format=original"  # PNG (the wiki otherwise sends WebP)
             title = html.unescape(re.sub(r"\s*\d{4}-\d{2}-\d{2}.*$", "", name.rsplit(".", 1)[0]))
-            found.append({"title": title, "image": image, "kind": kind})
+            date = re.search(r"\d{4}-\d{2}-\d{2}", name)
+            found.append({"title": title, "image": image, "kind": kind, "date": date.group(0) if date else ""})
     return found
 
 

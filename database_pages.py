@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 import gamedata
 import weapon_sources
 from gamedata import html_text, rich_html
-from search import matches
+from search import matches, signature_query
 from widgets import (
     tint,
     EvenGrid,
@@ -58,6 +58,16 @@ p { margin: 4px 0; color: #d6d9df; }
 .dim { color: rgba(255,255,255,0.55); }
 </style>
 """
+
+
+def _unreleased_tag(detail):
+    """A gold UNRELEASED tag over the effect text, for a weapon / artifact set from the datamined data (empty
+    otherwise)."""
+    if not getattr(detail, "unreleased", False):
+        return ""
+    return ("<p style='margin: 2px 0 6px 0;'><span style='background-color: #3d3216; color: #f5c451; "
+            "font-size: 8.5pt; font-weight: 800;'>&nbsp;UNRELEASED&nbsp;</span>"
+            "<span class='dim' style='font-size: 8.5pt;'>&nbsp;&nbsp;Datamined: may change before release</span></p>")
 
 
 def _weapon_extras(weapon_id):
@@ -164,7 +174,8 @@ class BrowsePage(QWidget):
         # row 1: search, and (weapons) the source dropdown beside it; row 2: [All] + rarities, then the weapon types
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.search = QLineEdit(placeholderText=f"Search {TITLES[kind].lower()}…")
+        self.search = QLineEdit(placeholderText=f"Search {TITLES[kind].lower()}…"
+                                + ("  (or a signature: “Nefer sig”)" if kind == "weapon" else ""))
         self.search.setMaximumWidth(SEARCH_WIDTH * 2)
         self.search.textChanged.connect(self.apply_filter)
         top.addWidget(self.search, 1)
@@ -374,12 +385,22 @@ class BrowsePage(QWidget):
         source = self.source_box.currentData() if self.source_box else None
         self.all_button.setChecked(rarity is None and wtype is None and source is None)
         entries = self._entries()
+        # "nefer sig", "HT signature", "sig" on its own: the weapons that are those characters' signatures
+        who = signature_query(text) if self.kind == "weapon" else None
+        signatures = getattr(self.index, "signatures", {}) or {}
+
+        def found(entry):
+            if who is None:
+                return matches(text, entry.name)
+            owners = signatures.get(entry.id) or []
+            return bool(owners) and (not who or any(matches(who, name) for name in owners))
+
         shown = 0
         for i in range(self.grid.count()):
             item = self.grid.item(i)
             entry = entries[item.data(Qt.UserRole)]
             hidden = (
-                not matches(text, entry.name)
+                not found(entry)
                 or bool(rarity and entry.rarity != rarity)
                 or bool(wtype and entry.type != wtype)
                 or bool(source and (weapon_sources.source_of(entry) or NEW) != source)
@@ -495,7 +516,7 @@ class BrowsePage(QWidget):
         if not self._loaded:
             return
         info, w, markup = self._loaded
-        parts = []
+        parts = [_unreleased_tag(w)]
         if w.affix:
             n = refinement - 1
             up = w.affix.upgrades[min(n, len(w.affix.upgrades) - 1)]
@@ -512,7 +533,7 @@ class BrowsePage(QWidget):
     def _show_artifact(self, info, a):
         rarities = sorted(a.rarity_list)
         self.sub_label.setText(f"Artifact set  ·  {rarities[0]}★ – {rarities[-1]}★")
-        parts = []
+        parts = [_unreleased_tag(a)]
         for n, bonus in zip((2, 4), info.bonuses):
             parts.append(f"<h3>{n}-piece bonus</h3><p>{rich_html(bonus)}</p>")
         self.text.setHtml(DETAIL_CSS + "".join(parts))

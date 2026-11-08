@@ -5,7 +5,9 @@ Data is stored in record_book.db next to the program. Game data comes from
 Project Amber (gi.yatta.moe) through ambr-py.
 """
 
+import json
 import os
+import shutil
 import sys
 
 
@@ -86,6 +88,10 @@ LINKS = [
 ]
 NAV_ICON = theme.color("#d8d9db")
 MAX_RECENT_SHOWN = 3
+BUFF_SCAN_DELAY_MS = 1500  # after the window comes up, before any kits that need reading are read
+TALENT_BOOSTS_KEY = "talent_boosts"  # gamedata.TALENT_BOOSTS, saved
+TALENTS_BASE_KEY = "talents_base"  # the saved talent levels are base ones (constellation levels added when shown)
+BUFF_SCAN_SAVE_EVERY = 8  # kits read between saves (a scan cut short carries on from there next time)
 
 
 def _discard(widget):
@@ -429,6 +435,10 @@ class MainWindow(QMainWindow):
         # the game data loads in the background while the pages are built (it's handed to them when it arrives,
         # once the window is finished)
         gamedata.run_async(gamedata.fetch_index, self.index_loaded)
+        # which talent each constellation raises (filled in after startup), and whether the saved talent levels
+        # are base ones yet (then the constellation's levels are added wherever they're shown)
+        gamedata.TALENT_BOOSTS.update(store.get_setting(TALENT_BOOSTS_KEY, {}) or {})
+        gamedata.TALENTS["base"] = bool(store.get_setting(TALENTS_BASE_KEY, False))
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
         self.setWindowIcon(shape_icon("book", theme.accent_hex(), 64))
         self.resize(1440, 860)
@@ -509,6 +519,7 @@ class MainWindow(QMainWindow):
         characters_page.add_requested.connect(self.add_from_database)
         characters_page.open_home.connect(self.open_character)
         characters_page.open_log.connect(self.open_log)
+        characters_page.build_saved.connect(self._builds_changed)
         for page in self.pages[1:]:
             page.message.connect(self.footer.status.setText)
 
@@ -526,8 +537,11 @@ class MainWindow(QMainWindow):
             f"Loaded {len(self.index.characters)} characters, {len(self.index.weapons)} weapons, "
             f"{len(self.index.artifacts)} artifact sets"  # what's shown (not the hidden unreleased ones)
         )
-        # the Buffs page comes from the kits: read them all the first time (or after the scanner changed)
-        self._scan_buffs(self.full_index, everything=not self.pages[5].scan_is_current())
+        # the Buffs page comes from the kits: read the ones this version of the scanner hasn't (after startup)
+        if getattr(self, "_revealed", False):  # (Update data: new characters' constellations, then their kits)
+            self._fill_talent_boosts(self.full_index, then=lambda: self._scan_buffs(self.full_index))
+        else:
+            self._scan_buffs(self.full_index)  # (waits for the window: see revealed())
         self._refresh_sources()
         self.index_ready.emit(True)
 
@@ -629,57 +643,125 @@ class MainWindow(QMainWindow):
 
         gamedata.run_async(gamedata.refresh_index, done)
 
-    def _scan_buffs(self, index, everything=False):
-        """Read characters' kits for the buffs and shreds they give the team (buff_scan) and save them for
-        the Buffs page. everything: every character (first launch, or after the scanner changed);
-        otherwise only characters whose kits haven't been read yet (new releases)."""
-        if getattr(self, "_buff_scan_running", False):  # e.g. Update data pressed during the first scan
+    def revealed(self):
+        """The loading screen is gone and the window is up: now start the background work that was waiting
+        (a kit scan running during startup fought the window's own work for Python's time, and the pictures
+        alone took 10s instead of under one)."""
+        self._revealed = True
+        if getattr(self, "full_index", None) and getattr(self, "_scan_waiting", False):
+            self._scan_waiting = False
+            # (which talents constellations raise first: what's shown depends on it)
+            QTimer.singleShot(BUFF_SCAN_DELAY_MS, lambda: self._fill_talent_boosts(
+                self.full_index, then=lambda: self._scan_buffs(self.full_index)))
+
+    def _fill_talent_boosts(self, index, then=None):
+        """Read which talent each character's constellations raise, for the ones not read yet (one kit at a
+        time, after startup), save it, then turn saved talent levels into base ones once."""
+        todo = [cid for cid in index.characters if str(cid) not in gamedata.TALENT_BOOSTS]
+
+        def finish():
+            self.store.set_setting(TALENT_BOOSTS_KEY, gamedata.TALENT_BOOSTS)
+            if not gamedata.TALENTS["base"]:
+                self._convert_talents()
+            if then:
+                then()
+
+        def next_one(n=0):
+            if n >= len(todo):
+                finish()
+                return
+
+            def done(found, error):
+                if not error:
+                    gamedata.TALENT_BOOSTS[str(todo[n])] = found
+                next_one(n + 1)
+
+            gamedata.run_async(lambda cid=todo[n]: gamedata.compute_talent_boosts(cid), done)
+
+        next_one()
+
+    def _convert_talents(self):
+        """Once: the saved talent levels become base ones (a copy of the database is kept first), and what's on
+        screen is shown again with the constellations' levels added."""
+        from pathlib import Path
+
+        path = Path(self.store.conn.execute("PRAGMA database_list").fetchone()[2] or "")
+        backup = path.with_name(f"{path.stem}.backup-before-talents{path.suffix}")
+        if path.is_file() and not backup.exists():
+            try:
+                shutil.copyfile(path, backup)
+            except OSError:
+                pass
+        self.store.convert_talents_to_base(
+            lambda cid, cons: gamedata.talent_boosts_at(cid, cons, always=True))
+        self.store.set_setting(TALENTS_BASE_KEY, True)
+        gamedata.TALENTS["base"] = True
+        self.roster_changed()
+        self.home.refresh()
+        log = self.pages[4]
+        if getattr(log, "char_id", None):
+            log.show_character(log.char_id)
+
+    def _scan_buffs(self, index):
+        """Read characters' kits for the buffs and shreds they give the team (buff_scan) and save them for the
+        Buffs page: only the kits not read yet by this version of the scanner (new characters, or all of them
+        after the scanner changed), and unreleased ones (their kits change between test builds). One kit at a
+        time, saved as it goes, so the window stays smooth and a scan cut short carries on next time."""
+        if getattr(self, "_buff_scan_running", False):  # e.g. Update data pressed during a scan
+            return
+        if not getattr(self, "_revealed", False):  # (during startup it waits for the window: see revealed())
+            self._scan_waiting = True
             return
         buffs = self.pages[5]
-        known = set() if everything else set(self.store.get_setting(buffs_page.KNOWN_KEY) or [])
+        versions = buffs.scan_versions()
         todo = [
             (cid, c.name) for cid, c in index.characters.items()
-            if cid not in known and not c.name.startswith("Lumine (")  # Lumine has the same kits as Aether
+            if (versions.get(str(cid)) != buff_scan.VERSION or cid in index.unreleased)
+            and not c.name.startswith("Lumine (")  # Lumine has the same kits as Aether
         ]
         if not todo:
             return
         status = self.footer.status.text()
-        self.footer.status.setText(f"{status} · reading {len(todo)} kit(s) for buffs…")
+        saved = self.store.get_setting(buffs_page.AUTO_KEY, {}) or {}
+        before = json.dumps(saved, sort_keys=True)
         self._buff_scan_running = True
+        total = len(todo)
 
-        def scan():
-            found = []
-            for cid, name in todo:
-                try:
-                    found.append((cid, name, buff_scan.scan_character(cid, name)))
-                except Exception:
-                    pass  # read again next time
-            return found
-
-        def done(found, error):
-            self._buff_scan_running = False
-            if error:
-                self.footer.status.setText(f"{status} · couldn't read kits for buffs: {error}")
-                return
-            saved = {} if everything else self.store.get_setting(buffs_page.AUTO_KEY, {})
-            for cid, name, result in found:
-                if result["entries"]:
-                    saved[cid] = {"name": name, **result}
+        def save():
             self.store.set_setting(buffs_page.AUTO_KEY, saved)
-            self.store.set_setting(buffs_page.KNOWN_KEY, sorted(
-                known | {cid for cid, _, _ in found if cid not in index.unreleased}))  # beta kits: re-read each launch
-            if everything:
-                self.store.set_setting(buffs_page.SCAN_KEY, buff_scan.VERSION)
-            buffs.reload()
-            added = [name for _, name, result in found if result["entries"]]
-            if everything:
-                self.footer.status.setText(f"{status} · Buffs: read {len(found)} kits, {len(added)} characters give team buffs")
-            elif added:
-                self.footer.status.setText(f"{status} · Buffs: added {', '.join(added)}")
-            else:
-                self.footer.status.setText(f"{status} · Buffs: no team buffs in {len(found)} new kit(s)")
+            self.store.set_setting(buffs_page.VERSIONS_KEY, versions)
 
-        gamedata.run_async(scan, done)
+        def next_kit(n=0):
+            if n >= total:
+                finish()
+                return
+            cid, name = todo[n]
+            self.footer.status.setText(f"{status} · reading kits for buffs ({n + 1} / {total})…")
+
+            def done(result, error):
+                if not error:  # (one that failed is read again next time)
+                    if result["entries"]:
+                        saved[str(cid)] = {"name": name, **result}
+                    else:
+                        saved.pop(str(cid), None)
+                    if cid not in index.unreleased:
+                        versions[str(cid)] = buff_scan.VERSION
+                if (n + 1) % BUFF_SCAN_SAVE_EVERY == 0:
+                    save()
+                next_kit(n + 1)
+
+            gamedata.run_async(lambda: buff_scan.scan_character(cid, name), done)
+
+        def finish():
+            self._buff_scan_running = False
+            save()
+            if json.dumps(saved, sort_keys=True) != before:  # (a rebuild only when a buff actually changed)
+                buffs.reload()
+                self.footer.status.setText(f"{status} · Buffs: read {total} kit(s), the list is up to date")
+            else:
+                self.footer.status.setText(status)
+
+        next_kit()
 
     def go(self, index):
         if index == 1:  # entering Characters always starts at the all-characters grid
@@ -700,6 +782,12 @@ class MainWindow(QMainWindow):
         self.dps_log.refresh_card()
         self.home.refresh()
         self.roster_changed()
+
+    def _builds_changed(self):
+        """Builds edited on the Characters list: the pages showing them catch up."""
+        self.dps_log.reload_roster()
+        self.dps_log.refresh_card()
+        self.home.refresh()
 
     def _todo_changed(self):
         self.home.set_tasks(self.todo.top_tasks(20), self.todo.weekday())  # (Home shows as many as fit)

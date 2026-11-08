@@ -136,6 +136,20 @@ NICKNAMES = {
 }
 
 
+# "sig", "sigs", "signature", "signatures", "signiture", "sig weapon"… (with what's left naming the character)
+_SIGNATURE = re.compile(r"\bsig(?:n\w*)?\b\.?(?:\s+weapons?\b)?", re.I)
+
+
+def signature_query(query):
+    """For "nefer sig" / "signature weapon of HT" / "Nefer's signiture": the character part ("nefer", "ht";
+    "" for "sig" on its own); None when the query doesn't ask for a signature weapon."""
+    if not _SIGNATURE.search(query):
+        return None
+    rest = _SIGNATURE.sub(" ", query)
+    rest = re.sub(r"(?i)\b(of|for|the)\b|'s\b|’s\b", " ", rest)
+    return " ".join(rest.split())
+
+
 def _norm(text):
     """Lower case, letters and digits only."""
     return re.sub(r"[^0-9a-z]", "", text.lower())

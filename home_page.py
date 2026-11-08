@@ -4,7 +4,7 @@ cards with small coloured tags."""
 
 import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import QEasingCurve, QEvent, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 import gamedata
 import servers
 import theme
-from widgets import CORNER, FlowLayout, RemoteIcon, card_pixmap, clear_layout, corner_path
+from widgets import CORNER, FlowLayout, RemoteIcon, card_pixmap, clear_layout, corner_path, talents_text
 
 ELEMENT_ORDER = ["PYRO", "HYDRO", "DENDRO", "ELECTRO", "ANEMO", "CRYO", "GEO"]
 ROTATE_MS = 7000  # each element's top DPS stays this long
@@ -34,6 +34,7 @@ SUPPORTS_MAX = 20  # Support Character Usage lists as many as fit, up to this
 SUPPORT_ROW = 44  # a support's row
 SUPPORT_GAP = 5
 TODO_ROW = 50  # a goal's row on Home's To-Do card
+ENDING_SOON_DAYS = 7  # an endgame mode with this little time left is tagged ENDING SOON
 TODO_GAP = 6
 SHOWCASE_MIN_HEIGHT = 210
 BANNER_MIN_HEIGHT = 140
@@ -258,7 +259,8 @@ class Showcase(QFrame):
             for text in slide["tags"]:
                 self.tags.addWidget(pill(text, "muted"))
             talents = [record.get(f"talent{i}") for i in (1, 2, 3)]
-            self.talents.setText("Talents " + "/".join(f"{t:02d}" if t else "–" for t in talents))
+            self.talents.setText("Talents " + talents_text(record.get("char_id"), record.get("constellation"),
+                                                         talents, pad=True))
             self.talents.show()
             self.view.setText("View entry ↗")
             self.view.setToolTip("Open their character log")
@@ -576,12 +578,15 @@ class BannerCarousel(QFrame):
             return
         banners, art = result
         self.banners = [b for b in banners if b["end"] > time.time()]
-        # pair each wish with its picture: character wishes in order, the weapon wish with Epitome Invocation
+        # pair each wish with its picture: character wishes in order, the weapon wish with Epitome Invocation;
+        # only a picture from the same phase (its date within a couple of days of the wish's start), so a page
+        # that's behind or laid out differently shows the featured character instead of last phase's banner
         characters = [a for a in art if a["kind"] == "character"]
         weapons = [a for a in art if a["kind"] == "weapon"]
         for banner in self.banners:
             pool = characters if banner["characters"] else weapons
-            banner["art"] = pool.pop(0) if pool else None
+            pick = pool.pop(0) if pool else None
+            banner["art"] = pick if pick and _same_phase(pick.get("date"), banner.get("start")) else None
         self.current = 0
         self._show()
         if len(self.banners) > 1:
@@ -757,6 +762,18 @@ class TodoPanel(QFrame):
             self.rows.addWidget(row)
 
 
+def _same_phase(date_text, start):
+    """A banner picture's date ('2026-11-04') is when the wish started (start: a timestamp), give or take the
+    time zones; no date to go by counts as a match."""
+    if not date_text or not start:
+        return True
+    try:
+        picture = datetime.strptime(date_text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return abs(picture - datetime.fromtimestamp(start, timezone.utc)) <= timedelta(days=2)
+
+
 def _small_card(pm, rarity):
     card = card_pixmap(pm, None, rarity, 34)
     card.setDevicePixelRatio(2)
@@ -827,8 +844,12 @@ class TimersPanel(QFrame):
             h.addLayout(text, 1)
             right = QVBoxLayout()
             right.setSpacing(2)
-            right.addWidget(_label(servers.countdown(end) if end else "—", "TimerValue"), 0, Qt.AlignRight)
-            right.addWidget(pill("LIVE" if end else "OFF", "green" if end else "muted"), 0, Qt.AlignRight)
+            soon = end is not None and end - datetime.now(timezone.utc) <= timedelta(days=ENDING_SOON_DAYS)
+            value = _label(servers.countdown(end) if end else "—", "TimerValue")
+            value.setProperty("soon", "true" if soon else "false")
+            right.addWidget(value, 0, Qt.AlignRight)
+            tag = ("ENDING SOON", "orange") if soon else ("LIVE", "green") if end else ("OFF", "muted")
+            right.addWidget(pill(*tag), 0, Qt.AlignRight)
             h.addLayout(right)
             for w in row.findChildren(QWidget):
                 w.setAttribute(Qt.WA_TransparentForMouseEvents)

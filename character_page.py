@@ -1,4 +1,4 @@
-﻿"""Characters page, laid out like a Prydwen character guide.
+"""Characters page, laid out like a Prydwen character guide.
 
 Centre: a hero banner (art, badges, info grid) and tabs split into titled sections.
 Right: a searchable, element-filterable list of every character to scroll between.
@@ -37,7 +37,7 @@ import theme
 from search import matches
 from gamedata import pretty, rich_html
 from widgets import ColumnGrid, EvenGrid, FilterGroup, ImageTile, clear_layout, filter_button, glossary_tooltips, section_header, RemoteIcon, card_pixmap, shape_icon
-from widgets import CORNER, SMALL_CORNER, corner_path, corners
+from widgets import CORNER, SMALL_CORNER, corner_path, corners, talents_text
 
 TABS = ["PROFILE", "SKILLS", "CONSTELLATIONS", "MY BUILD"]
 SORTS = [("Newest first", "newest"), ("Oldest first", "oldest"), ("Name (A–Z)", "name"), ("Rarity", "rarity")]
@@ -120,6 +120,7 @@ QPushButton#CollapseHeader:hover {{ color: rgb{a}; }}
 #LevelBadge {{ background: rgba(12,13,16,0.6); border: 1px solid {_rgba(a, 0.5)}; border-radius: 0; padding: 5px 10px;
                font-weight: 800; font-size: 8.5pt; color: #ffffff; }}
 #Body {{ color: #d6d9df; font-size: 11pt; }}
+#ListGear {{ color: #d6d9df; font-size: 9.5pt; }}
 QSlider::groove:horizontal {{ height: 4px; background: #3a3d46; border: none; }}
 QSlider::sub-page:horizontal {{ background: rgb{a}; }}
 QSlider::handle:horizontal {{ background: rgb{a}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
@@ -742,20 +743,266 @@ class ElementFilter(_HoverFrame):
 
 
 # ---------- the page ----------
+VIEW_KEY = "characters_view"  # "grid" or "list"
+BUILD_SAVED_DELAY_MS = 800
+LIST_CARD = 56
+LIST_TILE = 48
+# list view column widths (the header lines up with the rows)
+NAME_WIDTH, CONS_WIDTH, TALENTS_WIDTH, WEAPON_WIDTH, REFINE_WIDTH = 132, 52, 144, 230, 44
+ROW_HEIGHT = 76
+
+
+def _has_build(build):
+    return bool(build.get("weapon_id") or build.get("artifact1"))
+
+
+class _LevelPick(QToolButton):
+    """A level on the list view (constellation, talent, refinement): just the value until hovered, a menu of the
+    choices when clicked. (Far lighter than a combo box, with 100+ rows of them; and the mouse wheel scrolls the
+    list rather than changing a level.)"""
+
+    changed = Signal(int)  # the new index
+
+    def __init__(self, labels, index, tooltip, width):
+        super().__init__()
+        self.setObjectName("LevelPick")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedWidth(width)
+        self._tip = tooltip
+        self._labels = labels
+        self._index = index
+        self.setToolTip(tooltip)
+        self.setText(labels[index])
+        self.clicked.connect(self._menu)
+
+    def index(self):
+        return self._index
+
+    def set_labels(self, labels, plus=0):
+        """New labels for the same choices (a talent's levels with the constellation's levels added)."""
+        self._labels = labels
+        self._index = min(self._index, len(labels) - 1)
+        self.setText(labels[self._index])
+        if bool(plus) != (self.property("boosted") == "true"):
+            self.setProperty("boosted", "true" if plus else "false")
+            self.style().unpolish(self)
+            self.style().polish(self)
+        self.setToolTip(self._tip + (f"  (+{plus} from the constellation)" if plus else ""))
+
+    def set_index(self, index):
+        self._index = index
+        self.setText(self._labels[index])
+
+    def _menu(self):
+        from PySide6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        for i, label in enumerate(self._labels):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(i == self._index)
+            action.setData(i)
+        picked = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
+        if picked is not None and picked.data() != self._index:
+            self.set_index(picked.data())
+            self.changed.emit(self._index)
+
+
+class _Card(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+
+class BuildRow(QFrame):
+    """One character on the list view: their card and name, constellation, talent levels, weapon (with its
+    refinement) and artifact sets, each edited right there (saved as it changes)."""
+
+    open = Signal(str)  # the character's page
+    saved = Signal(str, dict)  # char_id, the whole build
+
+    def __init__(self, index, info, build, logged):
+        super().__init__()
+        self.setObjectName("Panel")
+        self.setFixedHeight(ROW_HEIGHT)
+        self.index, self.info = index, info
+        self.values = {
+            "weapon_id": build.get("weapon_id"),
+            "refinement": build.get("refinement") or 1,
+            "artifact1": build.get("artifact1"),
+            "artifact2": build.get("artifact2"),
+            "constellation": build.get("constellation") or 0,
+            **{f"talent{i}": build.get(f"talent{i}") or 1 for i in (1, 2, 3)},
+        }
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 8, 12, 8)
+        row.setSpacing(12)
+
+        card = _Card()
+        card.setFixedSize(LIST_CARD, LIST_CARD)
+        card.setCursor(Qt.PointingHandCursor)
+        card.setToolTip(f"Open {info.name}'s page")
+        card.clicked.connect(lambda: self.open.emit(info.id))
+
+        def portrait(el):
+            def drawn(pm):
+                art = card_pixmap(pm, el, info.rarity, LIST_CARD)
+                art.setDevicePixelRatio(2)
+                card.setPixmap(art)
+
+            gamedata.load_pixmap(info.icon, drawn, bulk=True)
+
+        gamedata.load_pixmap(gamedata.element_icon_url(info.element), portrait)
+        row.addWidget(card)
+        name = QLabel(f"<b>{html.escape(info.name, quote=False)}</b><br><span style='color:#8a91a0; font-size:8.5pt'>"
+                      f"{'★' * info.rarity}{'&nbsp; · &nbsp;Logged' if logged else ''}</span>")
+        name.setObjectName("Body")
+        name.setFixedWidth(NAME_WIDTH)
+        name.setWordWrap(True)
+        row.addWidget(name)
+
+        self.cons_box = _LevelPick([f"C{n}" for n in range(7)], self.values["constellation"], "Constellation", CONS_WIDTH)
+        self.cons_box.changed.connect(self._cons_changed)
+        row.addWidget(self.cons_box)
+        self.talent_boxes = []
+        for i, label in enumerate(("Normal Attack", "Elemental Skill", "Elemental Burst")):
+            box = _LevelPick([str(n) for n in range(1, 16)], self.values[f"talent{i + 1}"] - 1, label,
+                             (TALENTS_WIDTH - 24) // 3)
+            box.changed.connect(self._levels_changed)
+            self.talent_boxes.append(box)
+            row.addWidget(box)
+        self._relabel()
+
+        self.weapon_tile = ImageTile(LIST_TILE)
+        self.weapon_tile.clicked.connect(self._pick_weapon)
+        row.addWidget(self.weapon_tile)
+        self.weapon_name = QLabel()
+        self.weapon_name.setObjectName("ListGear")
+        self.weapon_name.setWordWrap(True)
+        self.weapon_name.setFixedWidth(WEAPON_WIDTH - LIST_TILE - REFINE_WIDTH - 24)
+        row.addWidget(self.weapon_name)
+        self.refine_box = _LevelPick([f"R{n}" for n in range(1, 6)], self.values["refinement"] - 1, "Refinement",
+                                     REFINE_WIDTH)
+        self.refine_box.changed.connect(self._refine_changed)
+        row.addWidget(self.refine_box)
+
+        self.artifact_tile = ImageTile(LIST_TILE)
+        self.artifact_tile.clicked.connect(self._pick_artifacts)
+        row.addWidget(self.artifact_tile)
+        self.artifact_name = QLabel()
+        self.artifact_name.setObjectName("ListGear")
+        self.artifact_name.setWordWrap(True)
+        self.artifact_name.setMinimumWidth(90)
+        row.addWidget(self.artifact_name, 1)
+        self._show_gear()
+
+    @staticmethod
+    def header():
+        """Column titles lined up with the rows."""
+        bar = QWidget()
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(10, 0, 12, 0)
+        row.setSpacing(12)
+        for text, width in (("CHARACTER", LIST_CARD + 12 + NAME_WIDTH), ("CONS", CONS_WIDTH),
+                            ("TALENTS", TALENTS_WIDTH), ("WEAPON", WEAPON_WIDTH), ("ARTIFACTS", None)):
+            label = _label(text, "PanelKicker")
+            if width:
+                label.setFixedWidth(width)
+                row.addWidget(label)
+            else:
+                row.addWidget(label, 1)
+        return bar
+
+    def _show_gear(self):
+        dim = "<span style='color:#8a91a0'>{}</span>"
+        weapon = self.index.weapons.get(self.values["weapon_id"]) if self.values["weapon_id"] else None
+        if weapon:
+            self.weapon_tile.set_content([weapon.icon], weapon.rarity)  # (the refinement is the R beside it)
+            self.weapon_name.setText(html.escape(weapon.name, quote=False))
+        else:
+            self.weapon_tile.clear()
+            self.weapon_name.setText(dim.format("Choose a weapon"))
+        self.weapon_tile.setToolTip("Change weapon" if weapon else "Choose a weapon")
+        self.refine_box.setVisible(bool(weapon))
+        sets = [self.index.artifacts.get(self.values[k]) for k in ("artifact1", "artifact2") if self.values[k]]
+        sets = [s for s in sets if s]
+        if sets:
+            self.artifact_tile.set_content([s.icon for s in sets], max(s.rarity for s in sets),
+                                           "4p" if len(sets) == 1 else "2p2p")
+            self.artifact_name.setText("<br>".join(html.escape(s.name, quote=False) for s in sets))
+        else:
+            self.artifact_tile.clear()
+            self.artifact_name.setText(dim.format("Choose artifact sets"))
+        self.artifact_tile.setToolTip("Change artifact sets" if sets else "Choose artifact sets")
+
+    def _relabel(self):
+        """The talent levels as they show with the constellation's levels added (the base level is kept)."""
+        added = gamedata.talent_boosts_at(self.info.id, self.cons_box.index())
+        for box, plus in zip(self.talent_boxes, added):
+            box.set_labels([str(base + plus) for base in range(1, 16 - plus)], plus)
+
+    def _save(self):
+        self.saved.emit(self.info.id, dict(self.values))
+
+    def _cons_changed(self, n):
+        self.values["constellation"] = n
+        self._relabel()  # (the base levels stay; what's listed shows the constellation's levels)
+        for i, box in enumerate(self.talent_boxes):  # (a base level above what's listed now comes down to it)
+            self.values[f"talent{i + 1}"] = box.index() + 1
+        self._save()
+
+    def _levels_changed(self, _=None):
+        for i, box in enumerate(self.talent_boxes):
+            self.values[f"talent{i + 1}"] = box.index() + 1
+        self._save()
+
+    def _refine_changed(self, i):
+        self.values["refinement"] = i + 1
+        self._show_gear()
+        self._save()
+
+    def _pick_weapon(self):
+        from dialogs import WeaponDialog
+
+        weapons = [w for w in self.index.weapons.values() if w.type == self.info.weapon_type]
+        dialog = WeaponDialog(weapons, self.values["weapon_id"], self.values["refinement"], self.window())
+        if dialog.exec() and dialog.weapon_id:
+            self.values.update(weapon_id=dialog.weapon_id, refinement=dialog.refinement)
+            self.refine_box.set_index(dialog.refinement - 1)
+            self._show_gear()
+            self._save()
+
+    def _pick_artifacts(self):
+        from dialogs import ArtifactDialog
+
+        dialog = ArtifactDialog(self.index.artifacts.values(), (self.values["artifact1"], self.values["artifact2"]),
+                                self.window())
+        if dialog.exec() and dialog.chosen:
+            chosen = dialog.chosen + [None]
+            self.values.update(artifact1=chosen[0], artifact2=chosen[1])
+            self._show_gear()
+            self._save()
+
+
 class CharacterPage(QWidget):
     visited = Signal(str)
     add_requested = Signal(str)
     open_home = Signal(str)
     open_log = Signal(str)  # a logged character's character log
     message = Signal(str)
+    build_saved = Signal()  # a build was edited on the list (once the edits stop)
 
     def __init__(self, store):
         super().__init__()
         self.store = store
         self.index = None
+        self._logged = set()
+        self._built = set()  # characters with a build filled out (the "Has build" filter)
         self.current_id = None
         self.element_filter = None  # shared by the grid's buttons and the rail's hover filter
-        self._card_parts = {}  # char_id -> (portrait, element icon, rarity, logged) for redrawing rail icons
+        self._card_parts = {}  # char_id -> (portrait, element icon, rarity) for redrawing rail icons
         self._request = 0
         self._pending = None  # the request still loading, if any
         self._markup = {}
@@ -892,6 +1139,17 @@ class CharacterPage(QWidget):
         self.sort_box.setMinimumWidth(150)
         self.sort_box.currentIndexChanged.connect(lambda _: self.index and self.populate())
         top.addWidget(self.sort_box)
+        top.addSpacing(12)
+        top.addWidget(_label("VIEW", "PanelKicker"))
+        self.view_buttons = {}
+        views = QButtonGroup(self)
+        for key, text, tip in (("grid", "Grid", "Character portraits"),
+                               ("list", "List", "Every character's build: talents, constellation, weapon and artifacts\n(edit them right there)")):
+            btn = filter_button(text, tooltip=tip)
+            btn.clicked.connect(lambda _=False, k=key: self._set_view(k))
+            views.addButton(btn)
+            self.view_buttons[key] = btn
+            top.addWidget(btn)
         v.addLayout(top)
 
         controls = QHBoxLayout()
@@ -909,6 +1167,10 @@ class CharacterPage(QWidget):
         )
         self.element_group.changed.connect(self.set_element_filter)
         controls.addWidget(self.element_group)
+        controls.addSpacing(8)
+        self.built_button = filter_button("Has build", tooltip="Only characters you've filled out a build for")
+        self.built_button.clicked.connect(lambda _=False: self.apply_filter())
+        controls.addWidget(self.built_button)
         controls.addStretch()
         v.addLayout(controls)
 
@@ -932,8 +1194,87 @@ class CharacterPage(QWidget):
         self.grid.setCursor(Qt.PointingHandCursor)
         self.grid.setStyleSheet("QListWidget { background: transparent; border: none; outline: 0; }")
         self.grid.itemClicked.connect(lambda item: self.show_item(item.data(Qt.UserRole)))
-        v.addWidget(self.grid, 1)
+        # list view: one row per character with their build, edited in place (built the first time it's shown)
+        self.build_list = QScrollArea()
+        self.build_list.setWidgetResizable(True)
+        self.build_list.setFrameShape(QFrame.NoFrame)
+        self.build_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.build_list.setStyleSheet("QScrollArea { background: transparent; }")
+        self.build_list.verticalScrollBar().valueChanged.connect(lambda _: self._fill_visible())
+        self.build_list.viewport().installEventFilter(self)  # (resized: more rows may fit)
+        self._rows = {}  # char_id -> BuildRow
+        self._list_stale = True
+        self.views = QStackedWidget()
+        self.views.addWidget(self.grid)
+        self.views.addWidget(self.build_list)
+        v.addWidget(self.views, 1)
+        self._save_timer = QTimer(self, singleShot=True, interval=BUILD_SAVED_DELAY_MS)
+        self._save_timer.timeout.connect(self.build_saved)
+        self._set_view(self.store.get_setting(VIEW_KEY, "grid"), remember=False)
         return view
+
+    def _set_view(self, view, remember=True):
+        self.view_buttons[view].setChecked(True)
+        if remember:
+            self.store.set_setting(VIEW_KEY, view)
+        self.views.setCurrentIndex(1 if view == "list" else 0)
+        if view == "list":
+            self._fill_list()
+            QTimer.singleShot(0, self._fill_visible)
+
+    def _fill_list(self):
+        """(Re)build the list's rows, in the grid's order, if the characters or their builds changed."""
+        if not self.index or not self._list_stale:
+            return
+        self._list_stale = False
+        bar = self.build_list.verticalScrollBar().value()
+        content = QWidget()
+        col = QVBoxLayout(content)
+        col.setContentsMargins(0, 0, 4, 0)
+        col.setSpacing(6)
+        col.addWidget(BuildRow.header())
+        # a row-sized slot per character; the row in it is only made once it scrolls near the view (styling 100+
+        # rows of pickers and pictures at once takes seconds)
+        self._rows = {}
+        for i in range(self.grid.count()):
+            slot = QWidget()
+            slot.setFixedHeight(ROW_HEIGHT)
+            QVBoxLayout(slot).setContentsMargins(0, 0, 0, 0)
+            slot.setHidden(self.grid.item(i).isHidden())
+            self._rows[self.grid.item(i).data(Qt.UserRole)] = slot
+            col.addWidget(slot)
+        col.addStretch()
+        self.build_list.setWidget(content)
+        QTimer.singleShot(0, lambda: (self.build_list.verticalScrollBar().setValue(bar), self._fill_visible()))
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.build_list.viewport():
+            QTimer.singleShot(0, self._fill_visible)
+        return super().eventFilter(obj, event)
+
+    def _fill_visible(self):
+        """Make the rows in (or just past) the list's view."""
+        if self.views.currentIndex() != 1 or not self._rows:
+            return
+        top = self.build_list.verticalScrollBar().value() - ROW_HEIGHT
+        bottom = top + self.build_list.viewport().height() + 4 * ROW_HEIGHT
+        for char_id, slot in self._rows.items():
+            if slot.isHidden() or slot.layout().count() or not (top <= slot.y() + ROW_HEIGHT and slot.y() <= bottom):
+                continue
+            row = BuildRow(self.index, self.index.characters[char_id], self.store.my_build(char_id) or {},
+                           char_id in self._logged)
+            row.open.connect(self.show_item)
+            row.saved.connect(self._row_saved)
+            slot.layout().addWidget(row)
+
+    def _row_saved(self, char_id, values):
+        self.store.set_my_build(char_id, values)
+        if _has_build(values):
+            self._built.add(char_id)
+        else:
+            self._built.discard(char_id)
+        self.message.emit(f"Saved {self.index.characters[char_id].name}'s build")
+        self._save_timer.start()  # (other pages catch up once the edits stop)
 
     # ----- guide mode: compact icon rail on the left -----
     def _build_rail(self):
@@ -979,6 +1320,9 @@ class CharacterPage(QWidget):
 
     def show_grid(self):
         self.rail_filter.strip.hide()
+        self.apply_filter()
+        if self.views.currentIndex() == 1:
+            self._fill_list()  # (a build edited on a character's page)
         self.mode.setCurrentIndex(0)
 
     def set_element_filter(self, element):
@@ -990,6 +1334,7 @@ class CharacterPage(QWidget):
     def clear_filters(self):
         self.rarity_group.set_value(None)
         self.weapon_group.set_value(None)
+        self.built_button.setChecked(False)
         self.set_element_filter(None)
 
     # ----- data -----
@@ -998,14 +1343,16 @@ class CharacterPage(QWidget):
         self.populate()
 
     def populate(self):
-        logged = {r["char_id"] for r in self.store.characters()}
+        logged = self._logged = {r["char_id"] for r in self.store.characters()}
+        self._built = {cid for cid in self.index.characters if _has_build(self.store.my_build(cid) or {})}
+        self._list_stale = True
         for view in (self.grid, self.rail):
             view.blockSignals(True)
             view.clear()
         for char in _sorted_characters(self.index.characters.values(), self.sort_box.currentData()):
             tip = f"{char.name}\n{'★' * char.rarity}  {pretty(char.element)} · {gamedata.weapon_type_name(char.weapon_type)}"
             if char.id in logged:
-                tip += "\n✔ In your Record Book"
+                tip += "\nIn your Record Book"
             grid_item = QListWidgetItem(char.name)
             rail_item = QListWidgetItem()
             for item in (grid_item, rail_item):
@@ -1019,18 +1366,20 @@ class CharacterPage(QWidget):
             self.rail.addItem(rail_item)
             if char.id == self.current_id:
                 self.rail.setCurrentItem(rail_item)
-            self._load_card(char, char.id in logged, (grid_item, rail_item))
+            self._load_card(char, (grid_item, rail_item))
         for view in (self.grid, self.rail):
             view.blockSignals(False)
         self.apply_filter()
+        if self.views.currentIndex() == 1:
+            self._fill_list()
 
-    def _load_card(self, char, logged, items):
+    def _load_card(self, char, items):
         grid_item, rail_item = items
 
         def with_element(element_pm):
             def with_portrait(portrait):
-                self._card_parts[char.id] = (portrait, element_pm, char.rarity, logged)
-                grid_item.setIcon(QIcon(card_pixmap(portrait, element_pm, char.rarity, logged=logged)))
+                self._card_parts[char.id] = (portrait, element_pm, char.rarity)
+                grid_item.setIcon(QIcon(card_pixmap(portrait, element_pm, char.rarity)))
                 self._set_rail_icon(rail_item)
 
             gamedata.load_pixmap(char.icon, with_portrait, bulk=True)
@@ -1044,8 +1393,8 @@ class CharacterPage(QWidget):
         if parts is None:
             return  # pictures still loading; _load_card calls back here when they arrive
         border = gamedata.ELEMENT_COLORS[self.index.characters[char_id].element] if char_id == self.current_id else None
-        portrait, element_pm, rarity, logged = parts
-        item.setIcon(QIcon(card_pixmap(portrait, element_pm, rarity, logged=logged, border=border)))
+        portrait, element_pm, rarity = parts
+        item.setIcon(QIcon(card_pixmap(portrait, element_pm, rarity, border=border)))
 
     def apply_filter(self):
         if not self.index:
@@ -1054,7 +1403,8 @@ class CharacterPage(QWidget):
         element = self.element_filter
         rarity = self.rarity_group.value
         weapon = self.weapon_group.value
-        self.all_button.setChecked(element is None and rarity is None and weapon is None)
+        built = self.built_button.isChecked()
+        self.all_button.setChecked(element is None and rarity is None and weapon is None and not built)
         shown = 0
         for i in range(self.grid.count()):
             char = self.index.characters[self.grid.item(i).data(Qt.UserRole)]
@@ -1064,11 +1414,16 @@ class CharacterPage(QWidget):
                 or not matches(text, char.name)
                 or bool(rarity and char.rarity != rarity)
                 or bool(weapon and char.weapon_type != weapon)
+                or (built and char.id not in self._built)
             )
             self.grid.item(i).setHidden(hidden)
+            if char.id in self._rows:
+                self._rows[char.id].setHidden(hidden)
             self.rail.item(i).setHidden(wrong_element)  # the rail only filters by element
             shown += not hidden
         self.count_label.setText(f"Showing {shown} characters")
+        if self._rows:
+            QTimer.singleShot(0, self._fill_visible)  # (once the list has laid out what's shown now)
 
     # ----- showing a character -----
     def show_item(self, char_id, visit=True):
@@ -1244,8 +1599,10 @@ class CharacterPage(QWidget):
         labels = gamedata.talent_labels(talents)
         record = self.store.character(self.current_id)
         logged = {}
-        if record:  # start each slider at the level you've logged for that talent
-            logged = {"Normal Attack": record["talent1"], "Elemental Skill": record["talent2"], "Elemental Burst": record["talent3"]}
+        if record:  # start each slider at the level you've logged for that talent (with the constellation's levels)
+            shown, _ = gamedata.talent_levels(record["char_id"], record.get("constellation"),
+                                              [record["talent1"], record["talent2"], record["talent3"]])
+            logged = dict(zip(("Normal Attack", "Elemental Skill", "Elemental Burst"), shown))
         v.addWidget(_section_title(f"{self._name} skills", accent))
         skills = KitSection("Skills", "Talent text and per-level multipliers, straight from the character data.")
         skills.body.addWidget(_two_columns(
@@ -1269,6 +1626,8 @@ class CharacterPage(QWidget):
         dialog = BuildDialog(self.index, info, self.store.my_build(str(info.id)) or {}, self)
         if dialog.exec():
             self.store.set_my_build(str(info.id), dialog.values)
+            self._built.add(str(info.id))
+            self._list_stale = True
             self._render_build(info)
             _make_selectable(self.scroll.widget())
             if self.store.character(str(info.id)):
@@ -1378,8 +1737,9 @@ class CharacterPage(QWidget):
                 text = "<br>".join(f"<b>{s.name}</b> <span style='color:#8a91a0'>2p:</span> {rich_html(s.bonuses[0])}" for s in sets)
             row.addWidget(_label(text or "—", "Body", wrap=True), 2)
             gear.body.addLayout(row)
+            levels = talents_text(info.id, build.get("constellation"), [build.get(f"talent{i}") for i in (1, 2, 3)], " / ")
             gear.body.addWidget(_label(
-                f"Talents&nbsp;&nbsp;<b>{build.get('talent1') or 1} / {build.get('talent2') or 1} / {build.get('talent3') or 1}</b>"
+                f"Talents&nbsp;&nbsp;<b>{levels}</b>"
                 f"&nbsp;&nbsp;&nbsp;&nbsp;Constellation&nbsp;&nbsp;<b>C{build.get('constellation') or 0}</b>", "Body", wrap=True))
         v.addWidget(gear)
 

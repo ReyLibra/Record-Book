@@ -143,6 +143,20 @@ def character_talents(detail):
     return levelled[:3]
 
 
+_TALENT_SLOTS = {1: 0, 2: 1, 9: 2}  # Project Amber's talentIndex -> Normal Attack, Elemental Skill, Elemental Burst
+
+
+def constellation_boosts(detail):
+    """{constellation (1-6): (talent 0-2, levels added)} for the constellations that raise a talent (C3 and C5:
+    +3 to the Skill, Burst or Normal Attack, depending on the character)."""
+    found = {}
+    for n, cons in (detail.get("constellation") or {}).items():
+        extra = (cons.get("extraData") or {}).get("addTalentExtraLevel") or {}
+        if extra.get("talentIndex") in _TALENT_SLOTS:
+            found[int(n) + 1] = (_TALENT_SLOTS[extra["talentIndex"]], extra.get("extraLevel") or 3)
+    return found
+
+
 def character_costs(char_id, level_from, level_to, talents):
     """({"level": Counter, "talents": Counter}) for a character goal. level_*: indices into level_steps();
     talents: [(from, to)] for Normal Attack, Skill and Burst."""
