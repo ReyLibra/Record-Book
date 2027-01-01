@@ -1,79 +1,42 @@
-"""Buffs page: every damage buff and RES/DEF shred characters give their team, filterable by buff
-type and by the element it affects (data in buffs_data.py)."""
+"""Buffs page: who gives the team each kind of damage buff or RES/DEF shred, and how much of it, from one constellation to
+another, as picked for 5-stars and for 4-stars (buffs_data.py, buff_combined.py). The one picked has every line it comes from in the side panel."""
 
 import html
+import math
 import re
+import time
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import (
-    QComboBox,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QScrollArea,
-    QStackedWidget,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QFontMetricsF, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (QAbstractButton, QFrame, QLabel, QLineEdit, QScrollArea, QSizePolicy, QStackedWidget, QToolTip,
+                               QWidget)
 
+import buff_combined
 import buff_totals
 import gamedata
-from buffs_data import ELEMENT_TAGS, FLAGS, LEGEND, TYPES, WHO, source_kind
+import look
+from buffs_data import ELEMENT_TAGS, FLAGS, LEGEND, LEGEND_TIP, TYPES, WHO, source_kind
+from depth import GOLD, DeepFrame, PageGround, RaisedBar, clear, draw_lit, draw_pressed, draw_raised, eased, gradient, namecard_url
+from dps_log_page import SidePanel
+from look import Combo, Elided, FileTabs, Panel, SnugTabs, label, painter, push_button, rounded
 from search import matches
-from widgets import ACCENT, MUTED, FilterGroup, card_pixmap, clear_layout, filter_button, glossary_tooltips, section_header
+from widgets import ACCENT, glossary_tooltips, scrolling
 
 # settings: what buff_scan read from each character's kit, and which scanner version read it
 AUTO_KEY = "auto_buffs"  # {char_id: {"name": str, "entries": [[...]], "terms": {term: [explanation, source]}}}
 KNOWN_KEY = "buff_known_chars"  # (older saves) [char_id]: characters whose kits had been read
 SCAN_KEY = "buff_scan_version"  # (older saves) the buff_scan.VERSION all of those came from
+RANGE_KEY = "buff_constellations"  # {"5": [first, last], "4": …}: the constellations the list compares
 VERSIONS_KEY = "buff_scan_versions"  # {char_id: buff_scan.VERSION their saved reading came from}
 
-PORTRAIT = 60
-LEFT_WIDTH = 250
-KICKER_WIDTH = 64  # the "TYPE" / "ELEMENT" labels in front of the filter rows
-SORTS = [("Element", "element"), ("Name A–Z", "name"), ("Rarity", "rarity"), ("Most buffs shown", "count")]
-
-# source chips: talents blue, constellations purple, special passives (Lunar/Stellar/Hexerei) gold
-CHIP_COLORS = {
-    "talent": ("rgba(0,158,236,0.16)", "rgba(0,158,236,0.7)"),
-    "constellation": ("rgba(138,95,204,0.2)", "rgba(160,120,230,0.75)"),
-    "special": ("rgba(201,163,106,0.18)", "rgba(214,178,118,0.8)"),
-}
-
-# who-gets-it badges: team green, enemies red, active blue…
-WHO_COLORS = {
-    "team": (96, 200, 128),
-    "others": (70, 190, 175),
-    "active": (0, 158, 236),
-    "self_active": (125, 150, 255),
-    "enemy": (235, 96, 96),
-    "self": (150, 154, 165),
-}
-CONDITION_COLOR = "#e0b45a"
-FLAG_COLORS = {}
-
-# every card's labels are styled by one sheet on the page: a style sheet set on each of ~2,000 labels is
-# parsed for each one, which made the page take seconds to build
-CARD_STYLE = "\n".join(
-    [
-        f"QLabel#BuffDot {{ color: {MUTED}; font-size: 10pt; }}",
-        "QLabel#BuffText { color: #d6d9df; font-size: 10pt; }",
-        "QLabel#BuffMeta { font-size: 8.5pt; }",
-        "QLabel#BuffName { font-size: 12pt; font-weight: 700; }",
-        f"QLabel#BuffSub {{ color: {MUTED}; font-size: 9pt; }}",
-        "QLabel#BuffKinds { font-size: 8pt; font-weight: 700; }",
-        "QFrame#BuffDivider { background: #373a43; border: none; }",
-        "QLabel#BuffTotal { color: #d6d9df; font-size: 9pt; }",
-        f"QLabel#BuffNote {{ color: {MUTED}; font-size: 8.5pt; font-style: italic; }}",
-        "QLabel#BuffChip { padding: 2px 0; font-size: 8.5pt; font-weight: 800; }",
-        "QLabel#BuffWho { padding: 2px 0; font-size: 8pt; font-weight: 800; }",
-    ]
-    + [f'QLabel#BuffChip[kind="{kind}"] {{ background: {bg}; border: 1px solid {border}; }}'
-       for kind, (bg, border) in CHIP_COLORS.items()]
-    + [f'QLabel#BuffWho[who="{who}"] {{ color: rgb{c}; background: rgba{c + (0.12,)}; border: 1px solid rgba{c + (0.55,)}; }}'
-       for who, c in WHO_COLORS.items()]
-)
+TAG_LEAST, PILL = 46, 24  # how wide a source's or a target's tag is at least, and how high
+CARD_LEAST, CARD_MOST, CARD_GAP = 82, 108, 8  # how high a card is: the same under every tab, so that whole rows fill the page
+CARD_WORDS = 14  # the size of the amounts on them
+CARD_WIDE, CARD_NARROW = 400, 290  # three to a row where they'd be this wide, two where they'd be that
+NAMECARD_OPACITY = 0.3
+STRIP_WIDE = round(CARD_MOST * 4.5)  # a namecard's picture, as large as any card shows it
+PANEL_WIDE, PANEL, PANEL_NARROW = 430, 350, 300  # the side panel, by the page's width
+SORTS = [("Largest at end", "last"), ("Largest at start", "first"), ("Element", "element"), ("Name A–Z", "name"), ("Rarity", "rarity")]
 
 _TALENT_NAMES = {"N": "Normal Attack", "E": "Elemental Skill", "Q": "Elemental Burst"}
 
@@ -145,14 +108,9 @@ class _Buff:
         assert who in WHO, f"unknown target {who!r} in {text!r}"
         words = tags.split()
         self.types = {w for w in words if w in TYPES}
-        self.elements = {w for w in words if w in ELEMENT_TAGS or w == "any"}
         self.constellation = source_kind(source) == "constellation"
         unknown = set(words) - set(TYPES) - set(ELEMENT_TAGS) - {"any"}
         assert not unknown, f"unknown buff tags {unknown} in {text!r}"
-
-    def affects(self, element):
-        # "any": the swirled / absorbed / active character's element, so any element but physical
-        return element in self.elements or (element != "phys" and "any" in self.elements)
 
 
 def source_order(source):
@@ -170,490 +128,919 @@ def source_order(source):
     return (4, 0)  # Lunar / Stellar / Hexerei / other passives
 
 
-def _set_shown(widget, shown):
-    """setVisible only when it changes: each call re-applies the style sheet, and with ~2,000 widgets on
-    the page that alone took seconds. The wanted state is kept on the widget: Qt counts a widget that was
-    never shown as hidden, so isHidden() can't tell "hide this" apart from "not on screen yet".
-    A widget that was never shown or hidden on purpose already appears with its parent, so showing it needs
-    no call at all (that skipped call was most of the time building the page)."""
-    if _is_shown(widget) != shown or not hasattr(widget, "_wanted_shown"):
-        if shown and not widget.testAttribute(Qt.WA_WState_ExplicitShowHide):
-            widget._wanted_shown = True
-            return
-        widget.setHidden(not shown)
-        widget._wanted_shown = shown
+_NUMBER_FIRST = re.compile(r"([+-]\d[\d.,]*(?:%|s\b)?)\s+(.*)")
+_STUCK = re.compile(r"(?<=[a-z.)])(?=[A-Z][a-z])|(?<=[a-z]{3})(?=\d)")  # words with no space between ("DustWhen a", "opponent1 stack")
 
 
-def _is_shown(widget):
-    """Whether the filters show this widget (whether or not the page is on screen yet)."""
-    return getattr(widget, "_wanted_shown", True)
+class Amounts(QWidget):
+    """What a buff gives, a row for each amount: the number on the left, and beside it what it's of."""
+
+    GAP, HIGH, BETWEEN = 10, 24, 3  # after the numbers; a row with one line; between two rows
+
+    def __init__(self, amount):
+        super().__init__()
+        self.rows = []  # [(the number or "", the words)]
+        # (a sentence with numbers in it stays one: "Q's form bonuses: +120% (Cleaner), +100% (Royal Guard)")
+        for part in _parts([amount]) if _NUMBER_FIRST.match(amount) else [amount]:
+            options = re.split(r" or (?=\+)", part)
+            for n, option in enumerate(options):
+                found = _NUMBER_FIRST.fullmatch(option)
+                number, words = found.groups() if found else ("", option)
+                self.rows.append((number, words + (" or" if n < len(options) - 1 else "")))
+        self._number, self._words = look.font(16, bold=True), look.font(13, bold=True)
+        widest = max(QFontMetrics(self._number).horizontalAdvance(number) for number, _words in self.rows)
+        self._left = widest + self.GAP if widest else 0
+        self._places = []
+        self.setAccessibleName(amount)
+
+    def height_for(self, width):
+        """The height the rows need at a width (this becomes the height it has)."""
+        number, words = QFontMetrics(self._number), QFontMetrics(self._words)
+        # the first line of the words stands on the same line as the number
+        drop = (self.HIGH + number.ascent() - number.descent()) // 2 - words.ascent()
+        self._places, y = [], 0
+        for value, text in self.rows:
+            left = self._left if value else 0
+            high = words.boundingRect(QRect(0, 0, width - left, 2000), int(Qt.TextWordWrap), text).height()
+            self._places.append((value, text, y, QRectF(left, y + drop, width - left, high + 2)))
+            y += max(self.HIGH, drop + high + 3) + self.BETWEEN
+        y -= self.BETWEEN
+        if self.maximumHeight() != y:
+            self.setFixedHeight(y)
+        self.update()
+        return y
+
+    def paintEvent(self, _event):
+        p = painter(self)
+        for value, text, y, area in self._places:
+            p.setPen(QColor(look.TEXT))
+            if value:
+                p.setFont(self._number)
+                p.drawText(QRectF(0, y, self._left, self.HIGH), Qt.AlignVCenter | Qt.AlignLeft, value)
+                p.setPen(QColor(look.mix(look.TEXT, look.SOFT, 0.35)))
+            p.setFont(self._words)
+            p.drawText(area, int(Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop), text)
+        p.end()
 
 
 class BuffLine(QWidget):
-    """One buff: its text (a bullet point when its source gives several) and who gets it."""
+    """One buff: a line with where it's from (E, A1, C2…) and who gets it, what it gives, and its text underneath. Placed by hand:
+    word-wrapped labels don't tell layouts their heights."""
 
-    def __init__(self, buff, terms=None, bullet=False):
-        """terms: {kit term: glossary key} to explain on hover."""
+    SPACE = 5  # between those
+
+    def __init__(self, buff, amount, terms=None):
+        """amount: what it gives, in a few words. terms: {kit term: glossary key} to explain on hover."""
         super().__init__()
         self.buff = buff
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
-        self.dot = QLabel("•")  # shown only while its source has more than one point on screen
-        self.dot.setObjectName("BuffDot")
-        row.addWidget(self.dot, 0, Qt.AlignTop)
-        _set_shown(self.dot, bullet)  # after it has a parent: shown parentless, it'd open as its own window
-        text = QLabel(buff_html(buff.text, terms))
-        text.setTextFormat(Qt.RichText)
-        text.setWordWrap(True)
-        text.setObjectName("BuffText")
-        glossary_tooltips(text)  # underlined kit terms explain themselves on hover
-        self.text = text
+        self.chip = self._tag(buff.source, _source_tip(buff.source), "BuffChip", "kind", source_kind(buff.source))
+        words, tip = WHO[buff.who]
+        self.who = self._tag(words, tip, "BuffWho", "who", buff.who)
+        self.amounts = Amounts(amount)
+        self.amounts.setParent(self)
+        self.text = QLabel(f"<p style='margin:0; line-height:128%'>{buff_html(_STUCK.sub(' ', buff.text), terms)}</p>", self)
+        self.text.setTextFormat(Qt.RichText)
+        self.text.setWordWrap(True)
+        self.text.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.text.setObjectName("BuffText")
+        glossary_tooltips(self.text)  # underlined kit terms explain themselves on hover
         self.meta = None
-        body = QVBoxLayout()
-        body.setSpacing(2)
-        body.addWidget(text)
-        # under the text: its special condition and whether it was added / couldn't be verified
-        meta = []
-        if buff.condition:
-            meta.append(f"<span style='color:{CONDITION_COLOR}'>⚑ {html.escape(buff.condition)}</span>")
-        if buff.flag:
-            label, _tip = FLAGS[buff.flag]
-            meta.append(f"<span style='color:{FLAG_COLORS[buff.flag]}; font-weight:700'>{label.upper()}</span>")
+        # under the text: what else it takes
+        meta = ([buff.condition if buff.condition.startswith("Depends") else f"Needs {buff.condition}"] if buff.condition else []) + ([FLAGS[buff.flag][0]] if buff.flag else [])
         if meta:
-            line = QLabel("&nbsp;&nbsp;·&nbsp;&nbsp;".join(meta))
-            line.setTextFormat(Qt.RichText)
-            line.setWordWrap(True)
-            line.setObjectName("BuffMeta")
-            if buff.flag:
-                line.setToolTip(FLAGS[buff.flag][1])
-            body.addWidget(line)
-            self.meta = line
+            self.meta = QLabel(", ".join(meta), self)
+            self.meta.setTextFormat(Qt.PlainText)
+            self.meta.setWordWrap(True)
+            self.meta.setObjectName("BuffMeta")
 
-        who_label, who_tip = WHO[buff.who]
-        who = QLabel(who_label.upper())
-        who.setAlignment(Qt.AlignCenter)
-        who.setFixedWidth(118)
-        who.setToolTip(who_tip)
-        who.setObjectName("BuffWho")
-        who.setProperty("who", buff.who)  # colored by CARD_STYLE
-        policy = who.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)  # a repeated badge is hidden, but its column stays
-        who.setSizePolicy(policy)
-        self.who = who
-        self._body = body
-        row.addLayout(body, 1)
-        row.addWidget(who, 0, Qt.AlignTop)
+    def _tag(self, words, tip, name, key, value):
+        """A small tag (its colour, by key and value, is from look.style())."""
+        tag = QLabel(words, self)
+        tag.setAlignment(Qt.AlignCenter)
+        tag.setToolTip(tip)
+        tag.setObjectName(name)
+        tag.setProperty(key, value)
+        tag.setFixedSize(max(TAG_LEAST, QFontMetrics(look.font(12, bold=True)).horizontalAdvance(words) + 26), PILL)
+        return tag
 
     def height_for(self, width):
-        """The height this line needs at a width, worked out from its labels (layouts cache theirs, and a
-        line a filter just hid or showed can leave them stale)."""
-        row = self.layout()
-        text_width = width - self.who.width() - row.spacing()
-        if _is_shown(self.dot):
-            text_width -= self.dot.sizeHint().width() + row.spacing()
-        height = self.text.heightForWidth(text_width)
-        if self.meta is not None:
-            height += self._body.spacing() + self.meta.heightForWidth(text_width)
-        return max(height, self.who.sizeHint().height(), self.dot.sizeHint().height() if _is_shown(self.dot) else 0)
+        """Puts everything in its place at a width; returns the height it all needs."""
+        self.who.move(width - self.who.width(), 0)
+        y = PILL + self.SPACE
+        high = self.amounts.height_for(width)
+        self.amounts.setGeometry(0, y, width, high)
+        y += high + self.SPACE
+        for part in (self.text, self.meta):
+            if part is not None:
+                part.ensurePolished()
+                high = part.heightForWidth(width)
+                part.setGeometry(0, y, width, high)
+                y += high + self.SPACE
+        return y - self.SPACE
 
 
 class BuffRow(QWidget):
-    """A source chip (E, A1, C2…) with every buff it gives listed beside it."""
+    """Every buff a source gives, one under the other."""
 
-    def __init__(self, source, buffs, terms=None):
+    EDGE, BETWEEN = 5, 16  # over the first and under the last; between two
+
+    def __init__(self, source, lines, terms=None):
+        """lines: [(buff, what it gives)]"""
         super().__init__()
         self.source = source
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 3, 0, 3)
-        row.setSpacing(10)
-        chip = QLabel(source)
-        chip.setAlignment(Qt.AlignCenter)
-        chip.setFixedWidth(68)
-        chip.setToolTip(_source_tip(source))
-        chip.setObjectName("BuffChip")
-        chip.setProperty("kind", source_kind(source))  # colored by CARD_STYLE
-        points = QVBoxLayout()
-        self.points = points
-        points.setContentsMargins(0, 0, 0, 0)
-        points.setSpacing(4)
-        self.lines = [BuffLine(b, terms, bullet=len(buffs) > 1) for b in buffs]
+        self.lines = [BuffLine(b, amount, terms) for b, amount in lines]
         for line in self.lines:
-            points.addWidget(line)
-        points.addStretch()  # the points stay at the top of the row
-        self.chip = chip
-        row.addWidget(chip, 0, Qt.AlignTop)
-        row.addLayout(points, 1)
-        self.update_badges()
+            line.setParent(self)
 
     def height_for(self, width):
-        """The height the shown points need beside the chip at a width."""
-        row = self.layout()
-        margins = row.contentsMargins()
-        points_width = width - margins.left() - margins.right() - self.chip.width() - row.spacing()
-        shown = [line.height_for(points_width) for line in self.lines if _is_shown(line)]
-        return (margins.top() + margins.bottom() + sum(shown) + self.points.spacing() * max(len(shown) - 1, 0))
-
-    def update_badges(self):
-        """Show who gets it once per run of points that go to the same people, and bullets only when
-        more than one point is shown (a filter can leave just one)."""
-        shown = [line for line in self.lines if _is_shown(line)]
-        previous = None
-        for line in shown:
-            _set_shown(line.who, line.buff.who != previous)
-            _set_shown(line.dot, len(shown) > 1)
-            previous = line.buff.who
+        """Puts the buffs in their places at a width; returns the height they need."""
+        y = self.EDGE
+        for line in self.lines:
+            high = line.height_for(width)
+            line.setGeometry(0, y, width, high)
+            y += high + self.BETWEEN
+        return y - self.BETWEEN + self.EDGE
 
 
-class CharacterBuffs(QFrame):
-    """A character's card: portrait and name on the left, their buffs on the right."""
+# ---------- who gives what ----------
+class Giver:
+    """A character who gives the team something: the lines of their kit that do, and what those come to."""
 
-    open_character = Signal(str)
+    def __init__(self, info, buffs, terms):
+        self.info, self.terms = info, terms
+        beside = {}
+        for b in buffs:
+            beside.setdefault(b.source, []).append(b)
+        self.lines = [(b, buff_totals.headline(b, info.name, beside[b.source]) or _kinds(b))
+                      for b in sorted(buffs, key=lambda b: source_order(b.source))]
+        self._combined = {}  # (which lines pass the filters, the constellations) -> {kind: Combined}
+        self.shown = {}  # the ones for the filters now
+        self.count = 0  # how many lines pass them
+        self.first, self.last = 0, 6
+        self.apply(lambda _buff: True)
 
-    def __init__(self, info, note, buffs, terms=None, stacking=()):
+    def apply(self, test, ranges=None):
+        """ranges: {rarity: (first constellation, last)}"""
+        if ranges:
+            self.first, self.last = ranges[rarity_of(self.info)]
+        passing = tuple(test(b) for b, _amount in self.lines)
+        key = passing, self.first, self.last
+        if key not in self._combined:
+            self._combined[key] = buff_combined.combine([x for x, ok in zip(self.lines, passing) if ok], self.info.name, self.first, self.last)
+        self.shown = self._combined[key]
+        self.count = sum(ok and self.reaches(b) for (b, _amount), ok in zip(self.lines, passing))
+
+    def reaches(self, buff):
+        """Whether they have the buff by the last constellation."""
+        return buff_combined.level(buff.source) <= self.last
+
+    def totals(self, combined):
+        """[(tag, amounts, its colour's kind)]: at the first constellation, and at the last if that's another one."""
+        ends = [(self.first, combined.first)] + ([(self.last, combined.last)] if self.last != self.first else [])
+        return [(f"C{n}", words, "constellation" if n else "talent") for n, words in ends]
+
+
+def rarity_of(info):
+    return 4 if info.rarity == 4 else 5
+
+
+def _kinds(buff):
+    """The kinds of buff it is, for a line with no amount in its text."""
+    return ", ".join(text for key, (text, _tip) in TYPES.items() if key in buff.types)
+
+
+# ---------- drawing ----------
+def _pill(p, x, y, words, kind, pixels=11, pad=7, high=18):
+    """A small tag (kind: as look.tag has them); returns how wide it is."""
+    fill, ink = look.tag(kind)
+    f = look.font(pixels, bold=True)
+    wide = QFontMetricsF(f).horizontalAdvance(words) + 2 * pad
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(fill))
+    look.box(p, QRectF(x, y, wide, high), high / 2)
+    look.write(p, f, ink, QRectF(x, y, wide, high), Qt.AlignCenter, words)
+    return wide
+
+
+def _line(p, x, y, room, high, words, bold, color, sizes=(15, 14, 13, 12)):
+    """Words on one line, in the largest of the sizes they fit in, cut short if there's none; returns whether they're all there."""
+    for pixels in sizes:
+        f = look.font(pixels, bold=bold)
+        m = QFontMetricsF(f)
+        if m.horizontalAdvance(words) <= room:
+            break
+    p.setFont(f)
+    p.setPen(QColor(color))
+    shown = m.elidedText(words, Qt.ElideRight, room)
+    p.drawText(QRectF(x, y, room + 2, high), Qt.AlignVCenter | Qt.AlignLeft, shown)
+    return shown == words
+
+
+def _parts(amounts):
+    """The amounts of a total, one by one."""
+    return [part for amount in amounts for part in re.split(r", (?=[+-][\d.])", amount)] or ["None"]
+
+
+def _shorten(parts, metrics, room):
+    """(the amounts, what's added in small) for one line: all of them, or as many as fit and how many more there are. Of a first
+    one that's too long by itself, what's in brackets goes before it's cut."""
+    def wide(words, rest):
+        return metrics.horizontalAdvance(words) + (metrics.horizontalAdvance(rest) if rest else 0)
+
+    for n in range(len(parts), 0, -1):
+        words, rest = ", ".join(parts[:n]), f"  +{len(parts) - n} more" if n < len(parts) else ""
+        if wide(words, rest) <= room:
+            return words, rest
+    words, rest = re.sub(r" \([^)]*\)", "", parts[0]), f"  +{len(parts) - 1} more" if len(parts) > 1 else ""
+    if words != parts[0]:
+        words += "…"
+    if wide(words, rest) > room:
+        words = metrics.elidedText(words, Qt.ElideRight, room - (metrics.horizontalAdvance(rest) if rest else 0))
+    return words, rest
+
+
+def _wrap(parts, metrics, room):
+    """[(the amounts, what's added in small)] on up to two lines, for a card with one total."""
+    whole = ", ".join(parts)
+    if metrics.horizontalAdvance(whole) <= room:
+        return [(whole, "")]
+    for n in range(len(parts) - 1, 0, -1):  # (rather between two amounts than inside one)
+        words = ", ".join(parts[:n]) + ","
+        if metrics.horizontalAdvance(words) <= room:
+            return [(words, ""), _shorten(parts[n:], metrics, room)]
+    first, words = parts[0].split(" "), ""
+    while first and metrics.horizontalAdvance(f"{words} {first[0]}".strip()) <= room:
+        words = f"{words} {first.pop(0)}".strip()
+    if words.count("(") > words.count(")") and words.rfind(" (") > 0:  # (nor inside brackets)
+        at = words.rfind(" (")
+        first, words = [words[at + 1:], *first], words[:at]
+    if not words or not first:
+        return [_shorten(parts, metrics, room)]
+    return [(words, ""), _shorten([" ".join(first), *parts[1:]], metrics, room)]
+
+
+def _strip(url, wide, high, ratio):
+    """The character's namecard for the right end of their card, faint and fading out to the left (made away from the window)."""
+    image = gamedata.read_image(url)
+    if image is None or image.isNull():
+        return None
+    out = QImage(round(wide * ratio), round(high * ratio), QImage.Format_ARGB32_Premultiplied)
+    out.setDevicePixelRatio(ratio)
+    out.fill(Qt.transparent)
+    p = painter(out)
+    shown = max(wide, high * image.width() / image.height())  # how wide the whole namecard is drawn
+    tall = shown * image.height() / image.width()
+    p.drawImage(QRectF(wide - shown, (high - tall) * 0.42, shown, tall), image, QRectF(image.rect()))
+    p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+    p.fillRect(QRectF(0, 0, wide, high), gradient((0, 0), (wide * 0.75, 0),
+                                                  [(at, clear("#000000", a)) for at, a in eased(0, 1, 255 * NAMECARD_OPACITY)]))
+    p.end()
+    return out
+
+
+class Board(QWidget):
+    """A card for everyone who gives the kind of buff that's open: what it comes to at the first constellation and at the last."""
+
+    picked = Signal(object)  # Giver
+    opened = Signal(object)  # Giver (double-clicked, or Enter)
+
+    def __init__(self):
         super().__init__()
-        self.info = info
-        self.stacking = stacking
-        self.setObjectName("Card")
-        self._portrait_pm = None
-        self._logged = None
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 12, 16, 12)
-        layout.setSpacing(18)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Characters")
+        self.found = []  # [(Giver, Combined)]
+        self.current = self._over = None
+        self.logged = set()
+        self.columns, self.high, self.view = 1, CARD_LEAST, 0
+        self._strips, self._tiles = {}, {}  # (character, scale) -> namecard; (character, size, scale) -> portrait
+        self._asked = set()  # the namecards that are made or on their way
+        self._cut = {}  # n -> what didn't fit on its card
 
-        # portrait with the name, element and weapon beside it
-        side = QHBoxLayout()
-        side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(12)
-        left = QVBoxLayout()
-        left.setSpacing(3)
-        self.portrait = QLabel()
-        self.portrait.setFixedSize(PORTRAIT, PORTRAIT)
-        self.portrait.setCursor(Qt.PointingHandCursor)
-        self.portrait.setToolTip(f"Open {info.name} on the Characters page")
-        self.portrait.mousePressEvent = lambda e: e.button() == Qt.LeftButton and self.open_character.emit(info.id)
-        name = QLabel(f"<a href='#' style='color:#ffffff; text-decoration:none'>{html.escape(info.name)}</a>")
-        name.setObjectName("BuffName")
-        name.setWordWrap(True)
-        name.linkActivated.connect(lambda _: self.open_character.emit(info.id))
-        color = gamedata.ELEMENT_COLORS.get(info.element, "#ffffff")
-        sub = QLabel(
-            f"<span style='color:{color}'>{gamedata.pretty(info.element)}</span>"
-            f" · {gamedata.weapon_type_name(info.weapon_type)} · {'★' * info.rarity}"
-        )
-        sub.setObjectName("BuffSub")
-        # the kinds of buff the shown lines give (ATK, EM, Quills, RES Shred…); follows the filters
-        kinds_label = QLabel()
-        kinds_label.setTextFormat(Qt.RichText)
-        kinds_label.setWordWrap(True)
-        kinds_label.setObjectName("BuffKinds")
-        kinds_label.setToolTip("Kinds of buff shown for this character")
-        self._kinds_label = kinds_label
-        self._set_kinds(buffs)
-        side.addWidget(self.portrait, 0, Qt.AlignTop)
-        left.addWidget(name)
-        left.addWidget(sub)
-        left.addSpacing(4)
-        left.addWidget(kinds_label)
-        # a divider, then what the shown buffs add up to (at C0, or C6 with the Cons toggle on): under the
-        # portrait, across the whole column
-        self._divider = QFrame()
-        self._divider.setObjectName("BuffDivider")
-        self._divider.setFixedHeight(1)
-        self._total_label = QLabel()
-        self._total_label.setObjectName("BuffTotal")
-        self._total_label.setTextFormat(Qt.RichText)
-        self._total_label.setWordWrap(True)
-        self._total_label.setToolTip("What these buffs add up to (read from their text; each line says exactly what it does)")
+    # ----- what's on it -----
+    def show_cards(self, found, current):
+        self.found, self.current, self._over = found, current, None
+        self._cut.clear()
+        self.place()
 
-        if note:
-            note_label = QLabel(note)
-            note_label.setWordWrap(True)
-            note_label.setObjectName("BuffNote")
-            left.addWidget(note_label)
-        left.addStretch()
-        side.addLayout(left, 1)
-        holder = QWidget()
-        holder.setFixedWidth(LEFT_WIDTH)
-        column = QVBoxLayout(holder)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(6)
-        column.addLayout(side)
-        column.addWidget(self._divider)
-        column.addWidget(self._total_label)
-        column.addStretch()
-        layout.addWidget(holder)
-        self._holder = holder
-
-        lines = QVBoxLayout()
-        self._lines = lines
-        lines.setSpacing(2)
-        # one row per source, in kit order (E, Q, passives, C1–C6); a C3/C5 talent level-up sits with its
-        # constellation
-        groups = {}
-        for b in sorted(buffs, key=lambda b: source_order(b.source)):
-            groups.setdefault(b.source, []).append(b)
-        self.rows = [BuffRow(source, group, terms) for source, group in groups.items()]
-        for r in self.rows:
-            lines.addWidget(r)
-        lines.addStretch()
-        layout.addLayout(lines, 1)
-
-        gamedata.load_pixmap(info.icon, self._portrait_loaded)
-        # the text can be highlighted and copied (links and tooltips keep working)
-        for label in self.findChildren(QLabel):
-            if label is not self.portrait:
-                label.setTextInteractionFlags(label.textInteractionFlags() | Qt.TextSelectableByMouse)
-
-    def _set_kinds(self, buffs):
-        """Tags for the kinds of buff in buffs, in the filter buttons' order."""
-        kinds = {t for b in buffs for t in b.types}
-        self._kinds_label.setText("&nbsp; ".join(
-            f"<span style='background-color: rgba(0,158,236,0.16); color: #cfe6f7'>&nbsp;{html.escape(label)}&nbsp;</span>"
-            for key, (label, _tip) in TYPES.items() if key in kinds
-        ))
-
-    def _portrait_loaded(self, pm):
-        self._portrait_pm = pm
-        self._draw_portrait(bool(self._logged))
-
-    def set_logged(self, logged):
-        if logged != self._logged:
-            self._logged = logged
-            self._draw_portrait(logged)
-
-    def _draw_portrait(self, logged):
-        pm = card_pixmap(self._portrait_pm, None, self.info.rarity, PORTRAIT, logged=logged)
-        pm.setDevicePixelRatio(2)
-        self.portrait.setPixmap(pm)
-
-    def _set_total(self, buffs, level):
-        lines = buff_totals.totals(buffs, self.stacking, self.info.name)
-        _set_shown(self._divider, bool(lines))
-        _set_shown(self._total_label, bool(lines))
-        if lines:
-            self._total_label.setText(
-                f"<span style='color:#8c909b; font-size:8pt; font-weight:900'>TOTAL · {level}</span><br>"
-                + "<br>".join(re.sub(r"^([^:\s]+):", r"<b>\1:</b>", html.escape(line)) for line in lines))
-            self._total_label.setFixedHeight(_text_height(self._total_label, LEFT_WIDTH))
-
-    def apply(self, test, level="C0"):
-        """Show only the rows passing test(buff); returns how many are shown. level: "C0" or "C6", for
-        the total under the portrait."""
-        shown = 0
-        for r in self.rows:
-            row_shown = 0
-            for line in r.lines:
-                ok = test(line.buff)
-                _set_shown(line, ok)
-                row_shown += ok
-            _set_shown(r, row_shown > 0)
-            r.update_badges()
-            shown += row_shown
-        shown_buffs = [line.buff for r in self.rows for line in r.lines if _is_shown(line)]
-        self._set_kinds(shown_buffs)
-        self._set_total(shown_buffs, level)
-        _set_shown(self, shown > 0)
-        self._fit()
-        return shown
+    def set_view(self, high):
+        """high: how much of it is on screen at once."""
+        if high != self.view:
+            self.view = high
+            self.place()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if event.size().width() != event.oldSize().width():
-            self._fit()
+            self.place()
 
-    def _fit(self):
-        """Give each shown row, then the card, exactly the height its wrapped text needs at this width.
+    def place(self):
+        room = self.width() + CARD_GAP
+        self.columns = 3 if room // 3 - CARD_GAP >= CARD_WIDE else 2 if room // 2 - CARD_GAP >= CARD_NARROW else 1
+        rows = max(1, -(-len(self.found) // self.columns))
+        whole = max(1, (self.view + CARD_GAP) // (CARD_LEAST + CARD_GAP))  # how many rows are on screen at once
+        self.high = max(CARD_LEAST, min(CARD_MOST, (self.view + CARD_GAP) // whole - CARD_GAP))
+        self.setFixedHeight(rows * (self.high + CARD_GAP) - CARD_GAP)
+        self._cut.clear()
+        self.update()
 
-        Word-wrapped labels report a size hint for a narrow guessed width, and Qt's layouts share space
-        out by those hints: left alone, long sentences either leave a gap under the card or get their
-        rows squeezed and clipped. So the heights are worked out from the real width and fixed."""
-        width = self.contentsRect().width()  # inside the card's border
-        if width < 100:
+    def area(self, n):
+        wide = (self.width() - (self.columns - 1) * CARD_GAP) / self.columns
+        row, column = divmod(n, self.columns)
+        return QRectF(column * (wide + CARD_GAP), row * (self.high + CARD_GAP), wide, self.high)
+
+    def at(self, position):
+        return next((n for n in range(len(self.found)) if self.area(n).contains(QPointF(position))), None)
+
+    # ----- pictures -----
+    def prepare(self, everyone):
+        """Get everyone's pictures ready behind the page, so that none has to be waited for once a tab is opened."""
+        for info in everyone:
+            self._ask_strip(info, bulk=not self.isVisible())
+            self._portrait(info, min(80, self.high - 20))
+
+    def _ask_strip(self, info, bulk=False):
+        key = info.id, self.devicePixelRatioF()
+        if key in self._asked:
             return
-        layout = self.layout()
-        margins = layout.contentsMargins()
-        lines_width = width - margins.left() - margins.right() - LEFT_WIDTH - layout.spacing()
-        rows_height, shown = 0, 0
-        for row in self.rows:
-            if not _is_shown(row):
-                continue
-            # worked out from the labels, not the layouts: those cache their height for a width, and after a
-            # filter hid a line the row could keep its old height with the text floating in it
-            height = row.height_for(lines_width)
-            if height > 0 and row.maximumHeight() != height:  # fixed every time, or Qt may squeeze it
-                row.setFixedHeight(height)
-            rows_height += max(height, 0)
-            shown += 1
-        rows_height += self._lines.spacing() * max(shown - 1, 0)
-        border = self.height() - self.contentsRect().height()
-        side_height = self._holder.layout().totalHeightForWidth(LEFT_WIDTH)  # the wrapped buff kinds included
-        height = border + margins.top() + margins.bottom() + max(rows_height, side_height)
-        if height != self.height():
-            self.setFixedHeight(height)
-        # place the rows now: a card that was hidden by a filter keeps its old row positions otherwise,
-        # and the rows overlap
-        layout.invalidate()
-        layout.activate()
+        self._asked.add(key)
 
-    def showEvent(self, event):
-        super().showEvent(event)
+        def done(image, error):
+            if image is not None:
+                self._strips[key] = QPixmap.fromImage(image)
+                self.update()
+            elif error is not None:  # (no connection: another try the next time they're shown after a while)
+                QTimer.singleShot(15000, self, lambda: self._asked.discard(key))
+
+        gamedata.run_async(lambda: _strip(namecard_url(info), STRIP_WIDE, CARD_MOST, key[1]), done, bulk=bulk)
+
+    def _draw_strip(self, p, area, info):
+        """The namecard at the right end of a card: all of its height, and as much of its width as there's room for."""
+        self._ask_strip(info)
+        strip = self._strips.get((info.id, self.devicePixelRatioF()))
+        if strip is None:
+            return
+        scale = area.height() / strip.height()
+        wide = min(area.width(), strip.width() * scale)
+        p.save()
+        p.setClipPath(rounded(QRectF(area.right() - wide, area.top(), wide, area.height()), 0 if wide < area.width() else 12, 12, 12,
+                              0 if wide < area.width() else 12), Qt.IntersectClip)
+        p.drawPixmap(QRectF(area.right() - wide, area.top(), wide, area.height()), strip,
+                     QRectF(strip.width() - wide / scale, 0, wide / scale, strip.height()))
+        p.restore()
+
+    def _portrait(self, info, size):
+        key = info.id, size, self.devicePixelRatioF()
+        if key not in self._tiles:
+            self._tiles[key] = look.tile_pixmap(None, size, size * 0.2, None, key[2])
+
+            def loaded(pm):
+                if pm is not None:
+                    self._tiles[key] = look.tile_pixmap(pm, size, size * 0.2, None, key[2])
+                    self.update()
+
+            gamedata.load_pixmap(info.icon, loaded)
+        return self._tiles[key]
+
+    def paintEvent(self, event):
+        p, dirty = painter(self), QRectF(event.rect())
+        for n, (giver, combined) in enumerate(self.found):
+            area = self.area(n)
+            if not area.intersects(dirty):
+                continue
+            info = giver.info
+            element = info.element if info.element in look.ELEMENTS else look.ELEMENTS[0]
+            draw_lit(p, area, 12, look.panel(element))
+            self._draw_strip(p, area, info)
+            on = giver is self.current
+            if on or n == self._over:
+                p.setPen(QPen(QColor(look.outline(element)) if on else clear(look.TEXT, 70), 2))
+                p.setBrush(Qt.NoBrush)
+                look.box(p, area.adjusted(1, 1, -1, -1), 11)
+            face = min(80, self.high - 20)
+            spot = QRectF(area.x() + 10, area.y() + (self.high - face) / 2, face, face)
+            tile = self._portrait(info, face)
+            look.put(p, spot, tile)
+            if info.id in self.logged:
+                self._tick(p, spot.right() - 5, spot.top() + 5)
+            left = spot.right() + 11
+            room, y = area.right() - 11 - left, area.y() + (self.high - 65) / 2
+            _line(p, left, y - 1, room, 18, info.name, False, look.TEXT if on else look.SOFT, (13, 12))
+            self._cut[n] = self._amounts(p, left, y + 20, room, giver.totals(combined))
+        p.end()
+
+    @staticmethod
+    def _amounts(p, left, y, room, totals):
+        """The totals: the last one (what they give at the end) in bold, the one before it quiet. Every card has them in the same
+        places and at the same size; one that's alone may go on in the other's place. Returns those that aren't all there."""
+        cut = []
+        for n, (tag, amounts, kind) in enumerate(totals):
+            strong, parts = n == len(totals) - 1 and bool(amounts), _parts(amounts)
+            f = look.font(CARD_WORDS, bold=strong)
+            metrics = QFontMetricsF(f)
+            lines = _wrap(parts, metrics, room - 38) if len(totals) == 1 else [_shorten(parts, metrics, room - 38)]
+            _pill(p, left, y + 1, tag, kind)
+            for words, rest in lines:
+                look.write(p, f, look.TEXT if strong else look.SOFT,
+                           QRectF(left + 38, y, room - 36, 20), Qt.AlignVCenter | Qt.AlignLeft, words)
+                if rest:
+                    p.setFont(look.font(CARD_WORDS))
+                    p.setPen(QColor(look.SOFT))
+                    p.drawText(QRectF(left + 38 + metrics.horizontalAdvance(words), y, room, 20), Qt.AlignVCenter | Qt.AlignLeft, rest)
+                y += 23
+            if lines[-1][1] or "…" in lines[-1][0]:
+                cut.append(f"{tag}: {', '.join(parts)}")
+        return "\n".join(cut)
+
+    @staticmethod
+    def _tick(p, x, y):
+        """They're in the DPS Log."""
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(look.ACCENT))
+        p.drawEllipse(QRectF(x - 8, y - 8, 16, 16))
+        p.setPen(QPen(QColor(look.ON_ACCENT), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(x - 3, y), QPointF(x - 1, y + 3))
+        p.drawLine(QPointF(x - 1, y + 3), QPointF(x + 4, y - 2))
+
+    # ----- mouse and keys -----
+    def _pick(self, n):
+        self.current = self.found[n][0]
+        self.update()
+        self.picked.emit(self.current)
+
+    def mouseMoveEvent(self, event):
+        over = self.at(event.position())
+        if over != self._over:
+            self._over = over
+            self.setCursor(Qt.ArrowCursor if over is None else Qt.PointingHandCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._over = None
+        self.update()
+
+    def mousePressEvent(self, event):
+        n = self.at(event.position())
+        if event.button() == Qt.LeftButton and n is not None:
+            self._pick(n)
+
+    def mouseDoubleClickEvent(self, event):
+        n = self.at(event.position())
+        if event.button() == Qt.LeftButton and n is not None:
+            self.opened.emit(self.found[n][0])
+
+    def keyPressEvent(self, event):
+        now = next((n for n, (giver, _c) in enumerate(self.found) if giver is self.current), None)
+        step = {Qt.Key_Left: -1, Qt.Key_Right: 1, Qt.Key_Up: -self.columns, Qt.Key_Down: self.columns}.get(event.key())
+        if now is None or step is None and event.key() not in (Qt.Key_Return, Qt.Key_Enter):
+            super().keyPressEvent(event)
+        elif step is None:
+            self.opened.emit(self.current)
+        elif 0 <= now + step < len(self.found):
+            self._pick(now + step)
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            n = self.at(event.pos())
+            if n is None:
+                QToolTip.hideText()
+            else:
+                info = self.found[n][0].info
+                more = [self._cut.get(n), "In your DPS Log" if info.id in self.logged else "", "Double-click to open the character"]
+                QToolTip.showText(event.globalPos(), "\n".join([info.name] + [m for m in more if m]), self, self.area(n).toRect())
+            return True
+        return super().event(event)
+
+
+# ---------- the side panel ----------
+class Sum(DeepFrame):
+    """What the picked character's buffs of the kind come to, at the first constellation and at the last."""
+
+    def __init__(self, giver, combined):
+        super().__init__()
+        totals = giver.totals(combined)[:2 if combined.grows else 1]
+        self._rows = [(tag, words, kind) for tag, amounts, kind in totals for words in amounts or ["None"]]
+        self._main = totals[-1][0]  # (the one that says it all)
+        self.setAccessibleName(", ".join(f"{tag} {words}" for tag, words, _kind in self._rows))
+        self._places = []
+
+    def height_for(self, width):
+        """Works out where the lines go (a long amount takes several)."""
+        self._places, y = [], 9
+        metrics = QFontMetrics(look.font(14, bold=True))
+        for tag, words, kind in self._rows:
+            high = max(20, metrics.boundingRect(QRect(0, 0, width - 64, 2000), int(Qt.TextWordWrap), words).height())
+            self._places.append((tag, words, kind, QRectF(54, y, width - 62, high)))
+            y += high + 5
+        return y + 4
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p, before = painter(self), None
+        for tag, words, kind, area in self._places:
+            if tag != before:
+                _pill(p, 11, area.y() + 1, tag, kind, pad=8)
+            before = tag
+            look.write(p, look.font(14, bold=True), look.TEXT if tag == self._main else look.SOFT,
+                       area, int(Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop), words)
+        p.end()
+
+
+class Other(look.Lit, QAbstractButton):
+    """Another of the character's buffs, on one line; pressing it opens its kind."""
+
+    def __init__(self, buff, amount):
+        super().__init__()
+        self._amount, self._source, self._who = amount, buff.source, WHO[buff.who][0]
+        self.setFixedHeight(34)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setAccessibleName(f"{self._source}: {amount}, {self._who}")
+        self.setToolTip(f"{amount}\nClick to compare it with everyone else's")
+
+    def paintEvent(self, _event):
+        p = painter(self)
+        area = look.snap(p, self.rect())
+        p.setOpacity(0.72)
+        draw_raised(p, area, 9)
+        p.setOpacity(1)
+        if self.underMouse() or self.hasFocus():
+            look.ring(p, area, 8.5)
+        left = 18 + _pill(p, 10, 8, self._source, source_kind(self._source))
+        who = self._who
+        f = look.font(12, bold=True)
+        wide = QFontMetricsF(f).horizontalAdvance(who)
+        look.write(p, f, look.SOFT, QRectF(area.right() - 11 - wide, 0, wide + 2, area.height()), Qt.AlignVCenter, who)
+        _line(p, left, 0, area.right() - 21 - wide - left, area.height(), self._amount, True, look.TEXT, (13, 12))
+        p.end()
+
+
+class _Roll(QScrollArea):
+    """The panel's list: as high as what's in it, scrolling when there's less room."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet("QScrollArea, QWidget#BuffRoll { background: transparent; }")
+        self.viewport().setAutoFillBackground(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumHeight(80)
+        self.high = 80
+
+    def sizeHint(self):
+        return QSize(200, self.high)
+
+
+class _List(PageGround):
+    """What's in the panel's list, with its boxes' shadows (so they scroll along); it says when its width changes."""
+
+    resized = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("BuffRoll")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.resized.emit()
+
+
+class Details(SidePanel):
+    """The picked character: what their buffs of the open kind come to, each line of the kit they come from, and what else they give."""
+
+    open_character = Signal(str)
+    kind_picked = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._now = None  # (giver, kind, Combined) that's shown
+        v = look.vbox(self, 0, 0)
+        v.addWidget(self.free, 1)
+        words = look.vbox(margins=(14, 0, 14, 14), spacing=0)
+        v.addLayout(words)
+        self.name, self.about = Elided("", "BuffName"), Elided("", "LkBannerText")
+        words.addWidget(self.name)
+        words.addWidget(self.about)
+        words.addSpacing(8)
+        self.roll = _Roll()
+        words.addWidget(self.roll)
+        words.addSpacing(10)
+        self.button = push_button("Open character", "LkRaised", lambda: self._now and self.open_character.emit(self._now[0].info.id),
+                                  "Their page, with their whole kit")
+        words.addWidget(self.button)
+
+    def show_giver(self, giver, kind, combined):
+        if self._now == (giver, kind, combined):
+            return
+        self._now = giver, kind, combined
+        info = giver.info
+        self.name.set_full(info.name)
+        self.about.set_full(f"{gamedata.pretty(info.element)} {gamedata.weapon_type_name(info.weapon_type)}, {info.rarity}-star")
+        self.show_character(info)
+        inside = _List()
+        column = look.vbox(inside, (0, 0, 0, 2), 6)
+        column.addWidget(label(f"{TYPES[kind][0]} in all", "LkTitle"))
+        self.sum = Sum(giver, combined)
+        column.addWidget(self.sum)
+        column.addSpacing(5)
+        column.addWidget(label("Where it comes from", "LkTitle"))
+        groups = {}
+        for buff, amount in combined.lines:
+            groups.setdefault(buff.source, []).append((buff, amount))
+        self.rows = []
+        for source, lines in groups.items():
+            box = DeepFrame()
+            b = look.vbox(box, (10, 4, 12, 5))
+            row = BuffRow(source, lines, giver.terms)
+            b.addWidget(row)
+            self.rows.append(row)
+            column.addWidget(box)
+        others = [x for x in giver.lines if x not in combined.lines and giver.reaches(x[0])]
+        if others:
+            column.addSpacing(5)
+            column.addWidget(label("Also gives", "LkTitle"))
+            for buff, amount in others:
+                other = Other(buff, amount)
+                kinds = [k for k, c in giver.shown.items() if (buff, amount) in c.lines]
+                other.setEnabled(bool(kinds))
+                if kinds:
+                    other.clicked.connect(lambda _=False, k=kinds[0]: self.kind_picked.emit(k))
+                column.addWidget(other)
+        column.addStretch()
+        self.roll.setWidget(inside)
+        inside.resized.connect(self._fit)
+        self.roll.verticalScrollBar().setValue(0)
         self._fit()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.free.setMinimumHeight(130 if self.height() >= 700 else 96 if self.height() >= 520 else 44)
 
-def _text_height(label, width):
-    """The height a word-wrapped rich-text label really needs at a width, laid out the way it's drawn (its
-    own heightForWidth can come up short with display scaling, and the last lines got cut off)."""
-    from PySide6.QtGui import QTextDocument
-
-    label.ensurePolished()  # its font from the page's style sheet
-    doc = QTextDocument()
-    doc.setDefaultFont(label.font())
-    doc.setDocumentMargin(0)
-    doc.setHtml(label.text())
-    doc.setTextWidth(width)
-    return int(doc.size().height()) + label.fontMetrics().descent() + 2
-
-
-def _kicker(text):
-    label = QLabel(text)
-    label.setObjectName("FieldLabel")
-    label.setFixedWidth(KICKER_WIDTH)
-    return label
+    def _fit(self):
+        """The heights for the width the list has (word-wrapped labels don't tell layouts theirs)."""
+        inside = self.roll.widget()
+        if self._now is None or inside is None:
+            return
+        for part in inside.findChildren(QLabel):
+            part.ensurePolished()
+        self.sum.setFixedHeight(self.sum.height_for(inside.width()))
+        for row in self.rows:
+            margins = row.parentWidget().layout().contentsMargins()
+            row.setFixedHeight(row.height_for(inside.width() - margins.left() - margins.right()))
+        inside.layout().activate()
+        self.roll.high = inside.layout().sizeHint().height()
+        self.roll.updateGeometry()
+        self.sum.update()
 
 
-class BuffsPage(QWidget):
+# ---------- the constellations to compare ----------
+class Stars(QWidget):
+    """Which characters the strip beside it is for."""
+
+    def __init__(self, rarity):
+        super().__init__()
+        self._rarity = rarity
+        self.setMinimumWidth(30)
+        self.setMaximumWidth(62)
+        self.setFixedHeight(34)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QSize(62, 34)
+
+    def paintEvent(self, _event):
+        p, short = painter(self), self.width() < 60
+        middle, y = (20 if short else 8), self.height() / 2
+        points = [(7 if k % 2 == 0 else 3.2, k * math.pi / 5) for k in range(10)]
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(GOLD))
+        p.drawPolygon(QPolygonF([QPointF(middle + r * math.sin(a), y - r * math.cos(a)) for r, a in points]))
+        p.setFont(look.font(13, bold=True))
+        p.setPen(QColor(look.TEXT))
+        p.drawText(QRectF(1 if short else 20, 0, 60, self.height()), Qt.AlignVCenter, str(self._rarity) if short else f"{self._rarity}-star")
+        p.end()
+
+
+class Range(QWidget):
+    """C0 to C6 on a strip, with the first and last one to compare lit. Pressing one moves the nearer end there, and either end
+    can be dragged; a double-click picks just the one."""
+
+    changed = Signal()
+    COUNT, INSET = 7, 3
+
+    def __init__(self, rarity, first, last):
+        super().__init__()
+        self.rarity, self.first, self.last = rarity, first, last
+        self._held = self._over = None  # while an end is moved: where the other one is; the one pointed at
+        self.setFixedHeight(34)
+        self.setMinimumWidth(self.COUNT * 21 + 2 * self.INSET)
+        self.setMaximumWidth(self.COUNT * 36 + 2 * self.INSET)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setToolTip(f"The constellations of {rarity}-stars to compare: press or drag either end.\nDouble-click for just one.")
+        self._name()
+
+    def sizeHint(self):
+        return QSize(self.maximumWidth(), 34)
+
+    def _name(self):
+        self.setAccessibleName(f"{self.rarity}-star constellations, C{self.first} to C{self.last}")
+
+    def area(self, n):
+        wide = (self.width() - 2 * self.INSET) / self.COUNT
+        return QRectF(self.INSET + n * wide, self.INSET, wide, self.height() - 2 * self.INSET)
+
+    def at(self, x):
+        return max(0, min(self.COUNT - 1, int((x - self.INSET) / self.area(0).width())))
+
+    def set_range(self, one, other):
+        now = min(one, other), max(one, other)
+        if now != (self.first, self.last) and 0 <= now[0] and now[1] < self.COUNT:
+            self.first, self.last = now
+            self._name()
+            self.update()
+            self.changed.emit()
+
+    def paintEvent(self, _event):
+        p = painter(self)
+        draw_pressed(p, look.snap(p, self.rect()), 9, look.TILE)
+        p.setPen(Qt.NoPen)
+        p.setBrush(clear(look.ACCENT, 70))
+        look.box(p, self.area(self.first).united(self.area(self.last)), 9)
+        for n in range(self.COUNT):
+            area, end, inside = self.area(n), n in (self.first, self.last), self.first < n < self.last
+            if end or n == self._over:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(look.ACCENT) if end else clear(look.TEXT, 28))
+                look.box(p, area, 9)
+            p.setFont(look.font(12, bold=end or inside))
+            p.setPen(QColor(look.ON_ACCENT if end else look.TEXT if inside or n == self._over else look.SOFT))
+            p.drawText(area, Qt.AlignCenter, f"C{n}")
+        if self.hasFocus():
+            look.ring(p, look.snap(p, self.rect()), 8.5)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            n = self.at(event.position().x())
+            self._held = self.last if abs(n - self.first) < abs(n - self.last) else self.first
+            self.set_range(self._held, n)
+
+    def mouseMoveEvent(self, event):
+        n = self.at(event.position().x())
+        if self._held is not None:
+            self.set_range(self._held, n)
+        if n != self._over:
+            self._over = n
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._held = None
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            n = self.at(event.position().x())
+            self.set_range(n, n)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._over = None
+        self.update()
+
+    def keyPressEvent(self, event):
+        """The arrows move the last one, with Shift the first."""
+        step = {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(event.key())
+        if step is None:
+            super().keyPressEvent(event)
+        elif event.modifiers() & Qt.ShiftModifier:
+            if self.first + step <= self.last:
+                self.set_range(self.first + step, self.last)
+        elif self.last + step >= self.first:
+            self.set_range(self.first, self.last + step)
+
+
+# ---------- the page ----------
+class BuffsPage(look.Page):
     message = Signal(str)
     open_character = Signal(str)
-    built = Signal()  # every card is built
+    built = Signal()  # everyone's kit is read in
+    TYPING_MS = 120  # the list is filtered this long after the last key, so typing never waits for it
 
     def __init__(self, store):
         super().__init__()
         self.store = store
         self.index = None
-        self.cards = []
-        self._shown = {}  # card -> number of buffs shown, for the "most buffs" sort
+        self.givers = []
+        self.kind = next(iter(TYPES))
+        self._picked = None  # the character picked, by id (they stay picked from tab to tab)
+        self._pending = []  # the kits still to put together
+        self._making = []  # the givers made so far
+        self._generation = 0  # counts reloads, so a newer one stops the one under way
+        self._filter_soon = QTimer(self, singleShot=True, interval=self.TYPING_MS)  # restarted by every key typed
+        self._filter_soon.timeout.connect(self.apply_filter)
 
-        self.setStyleSheet(CARD_STYLE)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 22, 28, 12)
-        layout.setSpacing(10)
-        head, self.count_label = section_header("Team buffs & shreds")
-        layout.addWidget(head)
-        legend = QLabel(LEGEND)
-        legend.setWordWrap(True)
-        legend.setStyleSheet(f"color: {MUTED}; font-size: 8.5pt;")
-        layout.addWidget(legend)
-
-        # row 1: search, include toggles (4★ Cons, 5★ Cons, Team Restrictions) ... sort
-        top = QHBoxLayout()
-        top.setSpacing(4)
-        self.search = QLineEdit(placeholderText="Search characters or buffs…  (e.g. Kazu, swirl, Lunar)")
+        layout = look.vbox(self, (24, 6, 24, 16), 0)
+        top = look.hbox(spacing=12)
+        top.addWidget(label("Team buffs and shreds", "LkHeading"))
+        self.count_label = Elided()
+        top.addWidget(self.count_label, 1)
+        self.search = QLineEdit(placeholderText="Filter by name or buff")
+        self.search.setObjectName("LkInput")
+        self.search.setToolTip("A character, or words in a buff: Kazuha, swirl, Lunar…")
         self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(360)
-        self.search.textChanged.connect(self.apply_filter)
+        self.search.setFixedWidth(210)
+        self.search.textChanged.connect(lambda _: self._filter_soon.start())
         top.addWidget(self.search)
-        top.addSpacing(12)
-        # what to include: lit = shown (by default everything but 5-star constellations)
-        self.four_cons_button = filter_button("4★ Cons", tooltip="Include 4-star characters' constellation buffs")
-        self.five_cons_button = filter_button("5★ Cons", tooltip="Include 5-star characters' constellation buffs")
-        self.restricted_button = filter_button(
-            "Team Restrictions", tooltip="Include buffs with special requirements (team makeup, Moonsign, Hexerei…)"
-        )
-        for btn, on in ((self.four_cons_button, True), (self.five_cons_button, False), (self.restricted_button, True)):
-            btn.setChecked(on)
-            btn.toggled.connect(lambda _: self.apply_filter())
-            top.addWidget(btn)
-        top.addStretch()
-        sort_label = QLabel("SORT")
-        sort_label.setObjectName("FieldLabel")
-        top.addWidget(sort_label)
-        top.addSpacing(6)
-        self.sort_box = QComboBox()
-        for label, key in SORTS:
-            self.sort_box.addItem(label, key)
-        self.sort_box.setMinimumWidth(170)
-        self.sort_box.currentIndexChanged.connect(lambda _: self._sort())
+        self.sort_box = Combo()
+        for text, key in SORTS:
+            self.sort_box.addItem(f"Sort: {text}", key)
+        self.sort_box.setToolTip("The order of the characters")
+        self.sort_box.currentIndexChanged.connect(lambda _: self._show_kind())
         top.addWidget(self.sort_box)
         layout.addLayout(top)
+        layout.addSpacing(12)
 
-        # row 2: buff types
-        types = QHBoxLayout()
-        types.setSpacing(4)
-        types.addWidget(_kicker("TYPE"))
-        self.type_group = FilterGroup([(key, label, None, tip) for key, (label, tip) in TYPES.items()], size=32)
-        self.type_group.changed.connect(lambda _: self.apply_filter())
-        types.addWidget(self.type_group)
-        types.addStretch()
-        layout.addLayout(types)
+        picks = look.hbox(spacing=5)
+        self.ranges = {}  # rarity -> its strip
+        for rarity in (5, 4):
+            strip = self.ranges[rarity] = Range(rarity, *self._saved_range(rarity))
+            strip.changed.connect(self._range_changed)
+            picks.addWidget(Stars(rarity), 2)
+            picks.addWidget(strip, 9)
+            picks.addSpacing(8)
+        picks.addStretch(1)
+        self.who_box, self.needs_box = Combo(), Combo()
+        self.who_box.addItem("Target: anyone", None)
+        for key, (text, _tip) in WHO.items():
+            self.who_box.addItem(f"Target: {text}", key)
+        self.who_box.setToolTip("Who receives it")
+        self.needs_box.addItem("Team restrictions: shown", True)
+        self.needs_box.addItem("Team restrictions: hidden", False)
+        self.needs_box.setToolTip("Buffs with special requirements (team makeup, Moonsign, Hexerei…)")
+        for box in (self.who_box, self.needs_box):
+            box.currentIndexChanged.connect(lambda _: self.apply_filter())
+            picks.addWidget(box)
+        layout.addWidget(RaisedBar(picks))
+        layout.addSpacing(8)
 
-        # row 3: the element a buff affects (DMG bonus, RES shred, crit…)
-        elements = QHBoxLayout()
-        elements.setSpacing(4)
-        elements.addWidget(_kicker("ELEMENT"))
-        options = []
-        for key, element in ELEMENT_TAGS.items():
-            if element:
-                options.append((key, "", gamedata.element_icon_url(element), f"Buffs and shreds for {gamedata.pretty(element)}"))
-            else:
-                options.append((key, "Phys", None, "Buffs and shreds for Physical damage"))
-        self.element_group = FilterGroup(options, size=32)
-        self.element_group.changed.connect(lambda _: self.apply_filter())
-        elements.addWidget(self.element_group)
-        elements.addStretch()
-        layout.addLayout(elements)
-
-        # row 4: who receives it
-        targets = QHBoxLayout()
-        targets.setSpacing(4)
-        targets.addWidget(_kicker("TARGET"))
-        self.who_group = FilterGroup([(key, label, None, tip) for key, (label, tip) in WHO.items()], size=32)
-        self.who_group.changed.connect(lambda _: self.apply_filter())
-        targets.addWidget(self.who_group)
-        targets.addStretch()
-        layout.addLayout(targets)
-
-        # the list and its messages ("Loading buffs…", "No buffs match…") share one area that keeps its size,
-        # so the filters above never move while the cards load
-        self.messages = QWidget()
-        m = QVBoxLayout(self.messages)
-        m.setContentsMargins(0, 4, 0, 0)
-        self.loading = QLabel("Loading game data…")
-        self.loading.setStyleSheet(f"color: {MUTED};")
-        m.addWidget(self.loading)
-        self.empty = QLabel("No buffs match these filters.")
-        self.empty.setStyleSheet(f"color: {MUTED}; padding: 20px 0;")
-        self.empty.hide()
-        m.addWidget(self.empty)
-        m.addStretch()
-
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        self.list = QVBoxLayout(content)
-        self.list.setContentsMargins(0, 4, 12, 12)
-        self.list.setSpacing(10)
-        self.list.addStretch()
-        self.scroll.setWidget(content)
+        self.tabs = SnugTabs()
+        self.tabs.picked.connect(lambda n: self.show_kind(list(TYPES)[n]))
+        self.board = Board()
+        self.board.picked.connect(self._pick)
+        self.board.opened.connect(lambda giver: self.open_character.emit(giver.info.id))
+        host = QWidget()
+        inside = look.vbox(host, (0, 0, 6, 0))
+        inside.addWidget(self.board)
+        inside.addStretch()
+        self.scroll = look.scroll_area(host)
+        self.scroll.verticalScrollBar().valueChanged.connect(lambda _: self.board.update())
+        self.scroll.viewport().installEventFilter(self)
+        self.empty = label("", "LkTitle")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setWordWrap(True)
         self.area = QStackedWidget()
-        self.area.addWidget(self.messages)
         self.area.addWidget(self.scroll)
-        layout.addWidget(self.area, 1)
+        self.area.addWidget(self.empty)
+        self.details = Details()
+        self.details.open_character.connect(self.open_character)
+        self.details.kind_picked.connect(self.show_kind)
+        folder = Panel(look.CARD, corners=FileTabs.UNDER)
+        f = look.hbox(folder, (12, 12, 12, 12), 8)
+        f.addWidget(self.area, 1)
+        f.addWidget(self.details)
+        self.tabs.join(folder)
+        layout.addWidget(self.tabs)
+        layout.addWidget(folder, 1)
+        self._show_message("Loading game data…")
 
-    def _show_message(self, text=None):
-        """The loading text (or, with text None, "No buffs match…") in place of the list."""
-        self.loading.setVisible(text is not None)
-        if text is not None:
-            self.loading.setText(text)
-        self.empty.setVisible(text is None)
-        self.area.setCurrentWidget(self.messages)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.width()
+        self.details.setFixedWidth(PANEL_WIDE if width >= 1600 else PANEL if width >= 1080 else PANEL_NARROW)
+        self._show_tabs()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize:
+            self.board.set_view(event.size().height())
+        return super().eventFilter(watched, event)
+
+    def _show_message(self, text):
+        """Words in place of the cards."""
+        self.empty.setText(text)
+        self.area.setCurrentWidget(self.empty)
+        self.details.hide()
 
     # ----- data -----
     def set_index(self, index):
         self.index = index
-        if not self.cards:
+        if not self.givers:
             self.reload()
 
     def scan_versions(self):
@@ -665,31 +1052,15 @@ class BuffsPage(QWidget):
             versions = {str(c): old for c in self.store.get_setting(KNOWN_KEY) or []} if old else {}
         return dict(versions)
 
-    def reload(self, force=False):
-        """Build every card from the saved kit readings (force: the loading screen builds them before the app
-        shows). With cards already up, the new ones are built off screen while the old ones stay, and swapped in
-        when they're all done: the page never empties to "Loading buffs…" after a kit scan."""
+    def reload(self):
+        """Put everyone's buffs together from the saved kit readings, a few at a time. What's shown stays until they're all in."""
         if not self.index:
             return
-        self._stale = False
-        if self.cards and not force:  # a rebuild: into a fresh list, unseen until it's done
-            host = QWidget()
-            target = QVBoxLayout(host)
-            target.setContentsMargins(self.list.contentsMargins())
-            target.setSpacing(self.list.spacing())
-            target.addStretch()
-            self._target = (host, target, [])
-        else:
-            clear_layout(self.list)  # also hides any open tooltip before the cards go
-            self.list.addStretch()
-            self.cards = []
-            self._shown = {}
-            self._target = None
         # (readings from an older scanner still show while that kit is read again)
         saved = self.store.get_setting(AUTO_KEY, {}) or {}
         # kits are read once per Traveler element (as Aether); show them under whichever twin is chosen
         by_name = {c.name: c for c in self.index.characters.values()}
-        pending = []
+        self._pending, self._making = [], []
         for char_id, data in saved.items():
             if not data.get("entries"):
                 continue
@@ -698,170 +1069,162 @@ class BuffsPage(QWidget):
             if name.startswith("Aether ("):
                 info = by_name.get(name) or by_name.get("Lumine" + name[len("Aether"):])
             if info:
-                pending.append((info, data["entries"], data.get("terms") or {}, data.get("stacks") or []))
-        # build the cards a few at a time, in the order they'll be shown: the first ones appear at once and
-        # the window keeps responding while the rest are added (all at once froze it for seconds)
-        key = self._sort_key()
-        if key:
-            pending.sort(key=lambda p: key(p[0]))
-        self._pending = pending
-        self._generation = getattr(self, "_generation", 0) + 1
-        # the list stays hidden until every card is built, so it doesn't grow and jump while loading; behind the
-        # loading screen it's up from the start instead, so each card is styled and laid out once, as it's added
-        # (revealing ~2,000 widgets at the end took seconds)
-        if not getattr(self, "_preloading", False) and self._target is None:
-            self._show_message("Loading buffs…" if pending else "Reading every character's kit for buffs… (only the first time)")
-        self._build_more(self._generation)
+                self._pending.append((info, data["entries"], data.get("terms") or {}))
+        self._generation += 1
+        if not self.givers:
+            self._show_message("Loading buffs…" if self._pending else "Reading every character's kit for buffs… (only the first time)")
+        if self._pending:
+            self._build_more(self._generation)
 
-    BATCH = 6  # cards built per pass of the event loop
-    PRELOAD_BATCH = 20  # (behind the loading screen, where nothing else needs the time)
+    BUILD_MS = 12  # how long a pass of the event loop spends on them…
+    BUILD_GAP_MS = 12  # …and the pause after it while another page is on screen, so that page stays smooth
 
     def _build_more(self, generation):
         if generation != self._generation:  # a newer reload took over
             return
-        logged = {r["char_id"] for r in self.store.characters()}
-        size = self.PRELOAD_BATCH if getattr(self, "_preloading", False) else self.BATCH
-        batch, self._pending = self._pending[:size], self._pending[size:]
-        for info, entries, terms, stacking in batch:
-            card = self._add_card(info, entries, terms, stacking)
-            card.set_logged(info.id in logged)  # (the filters are applied to every card at the end, once)
+        if scrolling() and not self.isVisible():  # (another page is: it stays smooth)
+            QTimer.singleShot(100, self, lambda: self._build_more(generation))
+            return
+        until = time.perf_counter() + self.BUILD_MS / 1000
+        while self._pending and time.perf_counter() < until:
+            self._making.append(self._giver(*self._pending.pop(0)))
         if self._pending:
-            self._show_count()
-            QTimer.singleShot(0, lambda: self._build_more(generation))
-        else:
-            if self._target is not None:  # a rebuild: swap the new list in for the old one
-                host, target, cards = self._target
-                self._target = None
-                position = self.scroll.verticalScrollBar().value()
-                self.scroll.setWidget(host)  # (the old list and its cards go with the widget it replaces)
-                self.list, self.cards, self._shown = target, cards, {}
-                QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(position))
-            self.apply_filter()  # shows the list (or "No buffs match…") now that every card is built
-            self._sort()
-            self._preloading = False
-            self.built.emit()
+            QTimer.singleShot(0 if self.isVisible() else self.BUILD_GAP_MS, self, lambda: self._build_more(generation))
+            return
+        self.givers, self._making = self._making, []
+        self._refresh_logged()
+        self.apply_filter()
+        self.board.prepare([g.info for g, _c in self.board.found] + [g.info for g in self.givers])  # (the ones on screen first)
+        self.built.emit()
 
-    def preload(self):
-        """Build the cards now, behind the loading screen (which waits for built)."""
-        if self.cards and not getattr(self, "_stale", False):
-            self._preloading = False
-            self.built.emit()
-        else:
-            self._preloading = True
-            self.reload(force=True)
-
-    def start_preload(self):
-        """The loading screen is about to put this page on top for a moment (unseen), so the list gets its real
-        width: showing it mustn't start a build of its own. The cards are then built hidden at that width
-        (built on screen, each one was styled as it appeared, which cost far more)."""
-        self._preloading = True
-        self.area.setCurrentWidget(self.scroll)
-
-    def _card_width(self):
-        """The width the list gives a card (known once the page has been on screen, even if it's hidden now)."""
-        margins = self.list.contentsMargins()
-        return self.scroll.viewport().width() - margins.left() - margins.right()
-
-    def _add_card(self, info, entries, terms, stacking=()):
+    @staticmethod
+    def _giver(info, entries, terms):
         # register the kit terms the entries mention, so hovering them explains what they are
         keys = {}
         for n, (term, (explanation, source)) in enumerate(sorted(terms.items())):
             key = f"kit{info.id}_{n}"
             gamedata.GLOSSARY[key] = (term, explanation, f"From {source}")
             keys[term] = key
-        card = CharacterBuffs(info, "", [_Buff(*e) for e in entries], keys, [tuple(x) for x in stacking])
-        card.open_character.connect(self.open_character)
-        _host, layout, cards = self._target if getattr(self, "_target", None) else (None, self.list, self.cards)
-        cards.append(card)
-        layout.insertWidget(layout.count() - 1, card)
-        if getattr(self, "_preloading", False) and self._card_width() > 100:
-            card.resize(self._card_width(), card.height())  # (hidden, the list doesn't size it yet)
-        return card
+        return Giver(info, [_Buff(*e) for e in entries], keys)
 
     def showEvent(self, event):
         super().showEvent(event)
-        if getattr(self, "_stale", False) and not getattr(self, "_preloading", False):
-            self.reload()
         self._refresh_logged()
 
     def _refresh_logged(self):
-        logged = {r["char_id"] for r in self.store.characters()}
-        for card in self.cards:
-            card.set_logged(card.info.id in logged)
+        self.board.logged = {r["char_id"] for r in self.store.characters()}
+        self.board.update()
 
     # ----- filters -----
-    def _test_for(self, card):
-        """test(buff) for one card under the current filters."""
-        kind = self.type_group.value
-        element = self.element_group.value
-        who = self.who_group.value
-        plain = not self.restricted_button.isChecked()
-        query = self.search.text().strip()
-        name_hit = matches(query, card.info.name)
-        # constellation buffs only when that rarity's "Cons" toggle is on
-        cons_button = self.five_cons_button if card.info.rarity >= 5 else self.four_cons_button
-        no_cons = not cons_button.isChecked()
+    def _saved_range(self, rarity):
+        """The constellations picked for a rarity the last time: all of them until then."""
+        try:
+            first, last = (self.store.get_setting(RANGE_KEY) or {})[str(rarity)]
+            return (first, last) if 0 <= first <= last <= 6 else (0, 6)
+        except (KeyError, TypeError, ValueError):
+            return 0, 6
 
-        def test(buff):
-            return (
-                (kind is None or kind in buff.types)
-                and (element is None or buff.affects(element))
-                and (who is None or buff.who == who)
-                and not (no_cons and buff.constellation)
-                and not (plain and buff.condition)
-                and (not query or name_hit or query.lower() in (buff.text + " " + buff.condition).lower())
-            )
-
-        return test
-
-    def _level_for(self, card):
-        """The investment the card's total is at: C6 when that rarity's Cons toggle is on, else C0."""
-        button = self.five_cons_button if card.info.rarity >= 5 else self.four_cons_button
-        return "C6" if button.isChecked() else "C0"
+    def _range_changed(self):
+        self.store.set_setting(RANGE_KEY, {str(rarity): [r.first, r.last] for rarity, r in self.ranges.items()})
+        self.apply_filter()
 
     def apply_filter(self):
-        # the list is laid out once at the end, not again after every card's new height
-        self.list.setEnabled(False)
-        try:
-            for card in self.cards:
-                self._shown[card] = card.apply(self._test_for(card), self._level_for(card))
-        finally:
-            self.list.setEnabled(True)
-            self.list.activate()
-        self._show_count()
-        if self.sort_box.currentData() == "count":
-            self._sort()
+        self._filter_soon.stop()
+        if not self.givers:
+            return
+        who, restricted = self.who_box.currentData(), self.needs_box.currentData()
+        ranges = {rarity: (r.first, r.last) for rarity, r in self.ranges.items()}
+        for giver in self.givers:
+            giver.apply(lambda b: (who is None or b.who == who) and (restricted or not b.condition), ranges)
+        self._show_kind()
 
-    def _show_count(self):
-        total = sum(self._shown.get(c, 0) for c in self.cards)
-        characters = sum(1 for c in self.cards if self._shown.get(c, 0))
-        building = bool(getattr(self, "_pending", None))
-        if self.cards and not building:  # (while building, the area keeps showing "Loading buffs…")
-            if total == 0:
-                self._show_message()
-            else:
-                self.area.setCurrentWidget(self.scroll)
-        self.count_label.setText(f"Showing {total} buffs from {characters} characters" + ("…" if building else ""))
+    def _found(self, giver):
+        """Whether the character, or something they give, is what's typed."""
+        query = self.search.text().strip()
+        return not query or matches(query, giver.info.name) or any(
+            query.lower() in f"{b.text} {b.condition} {amount}".lower() for b, amount in giver.lines)
 
-    def _sort_key(self):
-        """The card order for the sort box (on CharInfo), or None for "most buffs shown"."""
+    def _sorted(self, found):
         key = self.sort_box.currentData()
-        order = {e: i for i, e in enumerate(gamedata.ELEMENTS)}
-        if key == "name":
-            return lambda info: info.name
-        if key == "rarity":
-            return lambda info: (-info.rarity, info.name)
-        if key == "count":
-            return None
-        return lambda info: (order.get(info.element, 99), info.name)
+        order = {e: n for n, e in enumerate(gamedata.ELEMENTS)}
+        found.sort(key=lambda x: x[0].info.name)
+        if key == "element":
+            found.sort(key=lambda x: order.get(x[0].info.element, 99))
+        elif key == "rarity":
+            found.sort(key=lambda x: -x[0].info.rarity)
+        elif key in ("first", "last"):
+            found.sort(key=lambda x: max(map(buff_combined.size, getattr(x[1], key)), default=(False, -1)), reverse=True)
+        return found
 
-    def _sort(self):
-        key = self._sort_key()
-        if key is None:
-            cards = sorted(self.cards, key=lambda c: (-self._shown.get(c, 0), c.info.name))
-        else:
-            cards = sorted(self.cards, key=lambda c: key(c.info))
-        for i, card in enumerate(cards):
-            if self.list.indexOf(card) != i:
-                self.list.removeWidget(card)
-                self.list.insertWidget(i, card)
+    def _show_tabs(self):
+        counts = {kind: sum(kind in g.shown for g in self._here) for kind in TYPES}
+        roomy = self.width() >= 1600
+        self.tabs.set_tabs([f"{text}  {counts[kind]}" if roomy and self.givers else text for kind, (text, _tip) in TYPES.items()],
+                           list(TYPES).index(self.kind), look.CARD)
+
+    @property
+    def _here(self):
+        return [g for g in self.givers if self._found(g)]
+
+    def show_kind(self, kind):
+        """Open a kind of buff's tab."""
+        if kind != self.kind:
+            self.kind = kind
+            self._show_kind()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def place(self):
+        """How the page is left: for history.History."""
+        return None, {"kind": self.kind, "picked": self._picked}
+
+    def go_to(self, _which, details):
+        if (details["kind"], details["picked"]) != (self.kind, self._picked):
+            self.kind, self._picked = details["kind"], details["picked"]
+            self._show_kind()
+
+    def show_buff(self, char_id, kind, constellation=0):
+        """Open a kind of buff with this character picked (from What's New). Whatever filter would hide it is lifted: the
+        constellations compared reach the one it needs (until the next start: what was picked stays saved)."""
+        self._picked = char_id
+        self.search.clear()
+        for box in (self.who_box, self.needs_box):
+            box.setCurrentIndex(0)
+        info = next((g.info for g in self.givers if g.info.id == char_id), None)
+        if info is not None:
+            strip = self.ranges[rarity_of(info)]
+            if strip.last < constellation:
+                strip.blockSignals(True)
+                strip.set_range(strip.first, constellation)
+                strip.blockSignals(False)
+        self.show_kind(kind)
+        self.apply_filter()
+        giver = next((g for g, _c in self.board.found if g.info.id == char_id), None)
+        if giver is not None:
+            QTimer.singleShot(0, self, lambda: any(g is giver for g, _c in self.board.found) and self._pick(giver))
+
+    def _show_kind(self):
+        if not self.givers:
+            return
+        here = self._here
+        self._show_tabs()
+        people = [g for g in here if g.count]
+        self.count_label.set_full(f"{sum(g.count for g in people)} buffs from {len(people)} characters.  {LEGEND}")
+        self.count_label.setToolTip(LEGEND_TIP)
+        found = self._sorted([(g, g.shown[self.kind]) for g in here if self.kind in g.shown])
+        if not found:
+            self._show_message(f"No one gives {TYPES[self.kind][0]} with these filters." if people else "No buffs match these filters.")
+            self.board.show_cards([], None)
+            return
+        giver, combined = next((x for x in found if x[0].info.id == self._picked), found[0])
+        self.board.show_cards(found, giver)
+        self.area.setCurrentWidget(self.scroll)
+        self.details.show()
+        self.details.show_giver(giver, self.kind, combined)
+
+    def _pick(self, giver):
+        self._picked, self.board.current = giver.info.id, giver
+        self.board.update()
+        self.details.show_giver(giver, self.kind, giver.shown[self.kind])
+        n = next(n for n, (g, _c) in enumerate(self.board.found) if g is giver)
+        area = self.board.area(n)
+        self.scroll.ensureVisible(0, round(area.center().y()), 0, round(area.height() / 2) + 4)

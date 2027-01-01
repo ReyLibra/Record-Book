@@ -8,14 +8,13 @@ on disk for a day, and an old copy is used when the site can't be reached.
 import json
 import math
 import time
-import urllib.request
 from collections import Counter
 from functools import lru_cache
 
+import amber
 from gamedata import ASSETS, CACHE_DIR
 from materials_data import CHARACTER_EXP, WEAPON_EXP
 
-API = "https://gi.yatta.moe/api/v2/en/"
 MAX_AGE = 24 * 3600
 MORA = 202
 HEROS_WIT, HEROS_WIT_EXP = 104003, 20000  # the biggest character EXP book
@@ -31,9 +30,7 @@ def _get(path):
     if file.exists() and time.time() - file.stat().st_mtime < MAX_AGE:
         return json.loads(file.read_text(encoding="utf-8"))
     try:
-        req = urllib.request.Request(API + path, headers={"User-Agent": "RecordBook/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.load(resp)["data"]
+        data = amber.ask(path)  # (the same answer their page is made from)
     except Exception:
         if file.exists():  # offline: an old copy is better than nothing
             return json.loads(file.read_text(encoding="utf-8"))
@@ -137,9 +134,10 @@ def _level_costs(detail, steps, start, end, exp_table, book, book_exp, kind):
 
 
 def character_talents(detail):
-    """The three talents that level up (Normal Attack, Skill, Burst), as Amber's talent entries."""
+    """The three talents that level up (Normal Attack, Skill, Burst), as Amber's talent entries. (Ayaka's and Mona's
+    sprints are listed with a single level: not one of them.)"""
     talents = detail.get("talent") or {}
-    levelled = [talents[k] for k in sorted(talents, key=int) if talents[k].get("promote")]
+    levelled = [talents[k] for k in sorted(talents, key=int) if len(talents[k].get("promote") or {}) > 1]
     return levelled[:3]
 
 

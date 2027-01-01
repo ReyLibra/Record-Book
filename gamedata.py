@@ -1,48 +1,29 @@
-"""Genshin game data from Project Amber (gi.yatta.moe) via ambr-py, plus an image cache.
+"""Genshin game data from Project Amber (gi.yatta.moe, read by amber.py), plus an image cache.
 
 The fetch_* functions block, so the UI calls them through run_async(), which runs
 them on a worker thread and hands the result back on the UI thread.
-API responses are cached by ambr for an hour; images are cached on disk forever.
+Answers are kept for an hour; images are cached on disk forever.
 """
 
-import asyncio
 import hashlib
 import html
-import os
+import pickle
 import re
-import threading
+import time
 import urllib.error
 import urllib.request
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QImageReader, QPixmap
 
-from app_info import APP_DIR
-
-# ambr-py and aiohttp take about a second to import. Only downloads need them, so they're loaded on a
-# background thread while the window opens instead of delaying it (_api() waits for them if needed).
-_api_modules = {}
-_api_lock = threading.Lock()
-
-
-def _api():
-    with _api_lock:
-        if not _api_modules:
-            import ambr
-            from aiohttp_client_cache.backends.sqlite import SQLiteBackend
-            from aiohttp_client_cache.session import CachedSession
-            from loguru import logger
-
-            logger.disable("ambr")  # ambr logs every request at DEBUG level
-            _api_modules.update(ambr=ambr, SQLiteBackend=SQLiteBackend, CachedSession=CachedSession)
-    return _api_modules
-
-
-threading.Thread(target=_api, daemon=True, name="preload ambr").start()
+import amber
+import net
+from app_info import APP_DIR, VERSION
 
 HERE = APP_DIR
 CACHE_DIR = HERE / ".cache"
@@ -59,15 +40,6 @@ ELEMENT_COLORS = {
     "GEO": "#fab632",
     "DENDRO": "#a5c83b",
 }
-_ELEMENT_ICON_NAMES = {
-    "PYRO": "Fire",
-    "HYDRO": "Water",
-    "ELECTRO": "Electric",
-    "CRYO": "Ice",
-    "ANEMO": "Wind",
-    "GEO": "Rock",
-    "DENDRO": "Grass",
-}
 
 _MARKUP = re.compile(r"<[^>]+>|\{LINK#\w+\}|\{/LINK\}")
 
@@ -83,12 +55,12 @@ def resolve_layout(text):
     - '{TIMEZONE}' (your server's time zone) -> 'server time'
     A leading '#' only marks that the text contains placeholders, so it is dropped.
     """
-    if not text or "{" not in text:
-        return text or ""
+    text = (text or "").removeprefix("#")  # (some sources have filled in the placeholders but left it)
+    if "{" not in text:
+        return text
     text = _LAYOUT_PC.sub(r"\1", text)
     text = _LAYOUT_OTHER.sub("", text)
-    text = text.replace("{TIMEZONE}", "server time")
-    return text[1:] if text.startswith("#") else text
+    return text.replace("{TIMEZONE}", "server time")
 
 
 def clean(text):
@@ -230,8 +202,7 @@ def fetch_character_markup(char_id):
     as (texts, buffed). `buffed` holds the updated text of kits the game has reworked
     ("descriptionBuff", what Project Amber's Buff toggle shows), only where it differs.
 
-    ambr-py strips the color and link tags from its models, so this reads the same (cached) API
-    response directly. It also loads the character's glossary of linked terms (newer characters
+    amber.character leaves the color and link tags out, so this reads the same answer directly. It also loads the character's glossary of linked terms (newer characters
     have one) into GLOSSARY.
     """
     import unreleased
@@ -243,7 +214,7 @@ def fetch_character_markup(char_id):
             GLOSSARY[key] = (clean(name or key), description, "Game glossary")
             CHAR_GLOSSARY[char_id].append((clean(name or key), description))
         return texts, buffed
-    data = _run(lambda api: api._request(f"avatar/{char_id}", use_cache=True)).get("data") or {}
+    data = amber.ask(f"avatar/{char_id}")
     effects = (data.get("dictionary") or {}).get("effectsInfo") or {}
     CHAR_GLOSSARY[char_id] = []
     for key, e in effects.items():
@@ -270,7 +241,7 @@ def fetch_weapon_markup(weapon_id):
 
     if unreleased.is_weapon(weapon_id):
         return unreleased.weapon_markup(weapon_id)
-    data = _run(lambda api: api._request(f"weapon/{int(weapon_id)}", use_cache=True)).get("data") or {}
+    data = amber.ask(f"weapon/{int(weapon_id)}")
     affix = next(iter((data.get("affix") or {}).values()), None) or {}
     upgrades = affix.get("upgrade") or {}
     return [upgrades[k] for k in sorted(upgrades, key=int)]
@@ -312,15 +283,20 @@ def format_stat(prop, value):
     return f"{value:,.0f}" if prop in FLAT_STATS else f"{value * 100:.1f}%"
 
 
+def _ascension_bonus(detail, level):
+    """What a character's or weapon's ascensions have added by a level: {prop: value}."""
+    promotes = sorted(detail.upgrade.promotes, key=lambda p: p.unlock_max_level)
+    promote = next((p for p in promotes if p.unlock_max_level >= level), promotes[-1])
+    return {s.id: s.value for s in (promote.add_stats or [])}
+
+
 def character_stats(detail, curve, level):
     """Base HP/ATK/DEF and the ascension stat at a level (1–90), as {prop: value}."""
     if getattr(detail, "level_stats", None):
         import unreleased
 
         return unreleased.stats_at(detail.level_stats, level)
-    promotes = sorted(detail.upgrade.promotes, key=lambda p: p.unlock_max_level)
-    promote = next((p for p in promotes if p.unlock_max_level >= level), promotes[-1])
-    bonus = {s.id: s.value for s in (promote.add_stats or [])}
+    bonus = _ascension_bonus(detail, level)
     stats = {}
     for base in detail.upgrade.base_stats:
         mult = curve[str(level)]["curveInfos"][base.growth_type]
@@ -337,7 +313,7 @@ def real_talents(talents):
 
 
 def talent_labels(talents):
-    """In-game category for each talent. ambr's own `type` field doesn't match, so go by order.
+    """In-game category for each talent. The data's own `type` doesn't match, so go by order.
     Pass real_talents(...) so blank placeholders don't shift the labels."""
     levelled = [i for i, t in enumerate(talents) if t.upgrades]
     burst = levelled[-1] if levelled else -1
@@ -452,10 +428,6 @@ def format_multiplier(template, params):
     return _PARAM.sub(one, template)
 
 
-def element_icon_url(element):
-    return f"{ASSETS}UI_Buff_Element_{_ELEMENT_ICON_NAMES[element]}.png"
-
-
 _WEAPON_TYPE_NAMES = {"WEAPON_SWORD_ONE_HAND": "Sword", "WEAPON_CLAYMORE": "Claymore", "WEAPON_POLE": "Polearm",
                       "WEAPON_BOW": "Bow", "WEAPON_CATALYST": "Catalyst"}
 
@@ -516,21 +488,11 @@ class GameIndex:
     artifacts: dict  # id -> ArtifactInfo
     unreleased: set = field(default_factory=set)  # ids of the unreleased characters and weapons (unreleased.py)
     signatures: dict = field(default_factory=dict)  # weapon id -> [names of the characters it's the signature of]
+    news: dict = field(default_factory=dict)  # what the current version added (see _news)
+    complete: bool = field(default=True, compare=False)  # False: a site was down, so something may be missing
 
 
-# ---------- API ----------
-def _run(fn):
-    api_modules = _api()
-
-    async def main():
-        CACHE_DIR.mkdir(exist_ok=True)
-        cache = api_modules["SQLiteBackend"](str(CACHE_DIR / "ambr-cache.db"), expire_after=3600)
-        async with api_modules["CachedSession"](cache=cache) as session, api_modules["ambr"].AmbrAPI(session=session) as api:
-            return await fn(api)
-
-    return asyncio.run(main())
-
-
+# ---------- the lists ----------
 def _release_order(changelog, kind):
     """{item id: changelog entry number} from Project Amber's changelog, which lists the weapons and
     artifact sets each game version added (from 3.0 on). Items older than 3.0 aren't listed."""
@@ -542,6 +504,36 @@ def _release_order(changelog, kind):
             except ValueError:
                 pass
     return order
+
+
+def _news(changelog, characters):
+    """What the current version added: {"version": "7.3", "previous": "7.2", "characters": [ids], "updated": [ids of older characters it
+    changed], "weapons": [ids], "artifacts": [ids]}, or {} without the changelog."""
+    if not changelog:
+        return {}
+    earlier, latest = ([None] + sorted(changelog, key=int))[-2:]
+
+    def named(key):
+        return str(changelog[key].get("version") or f"{int(key) // 10}.{int(key) % 10}")
+
+    def listed(key, kind):
+        return (changelog[key].get("items") or {}).get(kind) or []
+
+    def released(cid):
+        date = characters[cid].release if cid in characters else None
+        return date.replace(tzinfo=None) if isinstance(date, datetime) else None
+
+    # older ones are listed again when a version changes them: they were out by the time of the version before
+    before = max((d for key in changelog if key != latest for i in listed(key, "avatar") if (d := released(str(i)))),
+                 default=datetime.min)
+    ids = [str(i) for i in listed(latest, "avatar")]
+    older = [i for i in ids if (released(i) or datetime.max) <= before]
+    return {
+        "version": named(latest), "previous": named(earlier) if earlier else "",
+        "characters": [i for i in ids if i not in older], "updated": older,
+        "weapons": list(_release_order({latest: changelog[latest]}, "weapon")),
+        "artifacts": list(_release_order({latest: changelog[latest]}, "reliquary")),
+    }
 
 
 TWINS = ("Aether", "Lumine")
@@ -565,6 +557,7 @@ def for_traveler(index, twin, keep=(), show_unreleased=False):
                    if show_unreleased or aid not in index.unreleased or kept(aid)},
         unreleased=index.unreleased,
         signatures=index.signatures,
+        news=index.news,
     )
 
 
@@ -661,31 +654,83 @@ def _signatures(characters, weapons, changelog):
     return out
 
 
+def find_character(index, char_id):
+    """The CharInfo of an id, however it was saved (a number or text), or None."""
+    if not index:
+        return None
+    found = index.characters.get(char_id) or index.characters.get(str(char_id))
+    if found is None and str(char_id).isdigit():
+        found = index.characters.get(int(char_id))
+    return found
+
+
+def gear(index, build):
+    """(weapon or None, [artifact sets]) of a logged character, a teammate or a build being filled in."""
+    sets = [index.artifacts.get(build.get(k)) for k in ("artifact1", "artifact2")]
+    return index.weapons.get(build.get("weapon_id")), [s for s in sets if s]
+
+
+INDEX_FILE = CACHE_DIR / "index.pickle"
+INDEX_FORMAT = 3  # raise it when CharInfo / WeaponInfo / ArtifactInfo / GameIndex change
+
+
+def save_index(index):
+    """Keep the lists as they are for the next start (load_saved_index), which then needs no downloads or parsing."""
+    import unreleased
+
+    ids = (set(unreleased.CHARACTER_IDS), set(unreleased.WEAPON_IDS), set(unreleased.ARTIFACT_IDS))
+    try:
+        net.save(INDEX_FILE, pickle.dumps((INDEX_FORMAT, VERSION, index, ids)))
+    except OSError:
+        pass  # (the next start reads the lists the long way)
+
+
+def load_saved_index():
+    """The lists saved by the last run of this version of the app, or None. The window opens with these, then
+    reads the current ones in the background (MainWindow._check_index)."""
+    import unreleased
+
+    try:
+        saved_format, version, index, ids = pickle.loads(INDEX_FILE.read_bytes())
+    except Exception:  # none yet, or damaged
+        return None
+    if saved_format != INDEX_FORMAT or version != VERSION:
+        return None
+    for known, saved in zip((unreleased.CHARACTER_IDS, unreleased.WEAPON_IDS, unreleased.ARTIFACT_IDS), ids):
+        known.clear()
+        known.update(saved)
+    SIGNATURES.clear()
+    SIGNATURES.update(index.signatures)
+    return index
+
+
+def _changelog():
+    try:
+        return amber.ask("changelog", static=True)
+    except Exception:  # ordering falls back to ids without it
+        return {}
+
+
 def fetch_index():
-    async def changelog(api):
-        try:
-            return (await api._request("changelog", static=True, use_cache=True)).get("data")
-        except Exception:  # ordering falls back to ids without it
-            return {}
+    import unreleased
 
-    async def go(api):
-        return await asyncio.gather(
-            api.fetch_characters(), api.fetch_weapons(), api.fetch_artifact_sets(), changelog(api)
-        )
-
-    chars, weapons, artifacts, log = _run(go)
+    with ThreadPoolExecutor(5) as pool:  # (side by side: each only waits for its site)
+        coming = pool.submit(unreleased.read_lists)
+        chars, weapons, artifacts, log = (job.result() for job in [
+            pool.submit(read) for read in (amber.characters, amber.weapons, amber.artifact_sets, _changelog)])
+        coming.exception()  # (waited for; without them the lists are the released ones)
     weapon_order = _release_order(log, "weapon")
     artifact_order = _release_order(log, "reliquary")
     characters = {}
     for c in chars:
-        element = c.element.name
+        element = c.element
         if c.beta or element not in ELEMENTS:
             continue
         name = c.name
         if c.name == "Traveler":  # one entry per twin and element; 10000005 is Aether, 10000007 is Lumine
             twin = "Lumine" if str(c.id).startswith("10000007") else "Aether"
             name = f"{twin} ({pretty(element)})"
-        characters[c.id] = CharInfo(c.id, name, element, c.weapon_type.value, c.rarity, c.icon, c.region or "", c.release)
+        characters[c.id] = CharInfo(c.id, name, element, c.weapon_type, c.rarity, c.icon, c.region, c.release)
     weapon_infos = {
         w.id: WeaponInfo(w.id, w.name, w.type, w.rarity, w.icon, (weapon_order.get(w.id, 0), w.id % 100))
         for w in weapons
@@ -701,13 +746,12 @@ def fetch_index():
     # unreleased characters, weapons and artifact sets (shown when the nav's Unreleased toggle is on); the app
     # works without them if that site is down
     unreleased_ids = set()
+    complete = False
     try:
-        import unreleased
-
         # only what Project Amber actually serves as released (not its beta entries): the moment it does,
         # that copy is used instead and the Lunaris one is dropped, same id, so logged records carry over
         new_chars, new_weapons = unreleased.fetch_lists(
-            {c.name for c in chars if not c.beta and c.element.name in ELEMENTS},
+            {c.name for c in chars if not c.beta and c.element in ELEMENTS},
             {w.name for w in weapon_infos.values()},
             set(characters) | set(weapon_infos),
         )
@@ -718,11 +762,12 @@ def fetch_index():
             new_sets = unreleased.fetch_artifacts(set(artifact_infos), {a.name for a in artifact_infos.values()})
             artifact_infos.update(new_sets)
             unreleased_ids |= set(new_sets)
+            complete = bool(log)
         except Exception:
             pass
     except Exception:
         pass
-    return GameIndex(
+    index = GameIndex(
         characters=characters,
         # Release order: the version that added it, then (for pre-3.0 items, and within a version) the
         # id's running number, which the game assigns in release order within a weapon type and rarity.
@@ -731,7 +776,12 @@ def fetch_index():
         artifacts=artifact_infos,
         unreleased=unreleased_ids,
         signatures=_signatures(characters, weapon_infos, log),
+        news=_news(log, characters),
+        complete=complete,
     )
+    if complete:
+        save_index(index)
+    return index
 
 
 @lru_cache(maxsize=None)
@@ -740,12 +790,12 @@ def fetch_character_detail(char_id):
 
     if unreleased.is_character(char_id):
         return unreleased.character_detail(char_id)
-    return _run(lambda api: api.fetch_character_detail(char_id))
+    return amber.character(char_id)
 
 
 @lru_cache(maxsize=None)
 def fetch_avatar_curve():
-    return _run(lambda api: api.fetch_avatar_curve())
+    return amber.ask("avatarCurve", static=True)
 
 
 @lru_cache(maxsize=None)
@@ -754,7 +804,7 @@ def fetch_weapon_detail(weapon_id):
 
     if unreleased.is_weapon(weapon_id):
         return unreleased.weapon_detail(weapon_id)
-    return _run(lambda api: api.fetch_weapon_detail(int(weapon_id)))
+    return amber.weapon(weapon_id)
 
 
 @lru_cache(maxsize=None)
@@ -763,12 +813,12 @@ def fetch_artifact_detail(set_id):
 
     if unreleased.is_artifact(set_id):
         return unreleased.artifact_detail(set_id)
-    return _run(lambda api: api.fetch_artifact_set_detail(int(set_id)))
+    return amber.artifact_set(set_id)
 
 
 @lru_cache(maxsize=None)
 def fetch_weapon_curve():
-    return _run(lambda api: api._request("weaponCurve", static=True, use_cache=True))["data"]
+    return amber.ask("weaponCurve", static=True)
 
 
 def weapon_max_level(detail):
@@ -783,9 +833,7 @@ def weapon_stats(detail, curve, level):
         import unreleased
 
         return unreleased.stats_at(detail.level_stats, level)
-    promotes = sorted(detail.upgrade.promotes, key=lambda p: p.unlock_max_level)
-    promote = next((p for p in promotes if p.unlock_max_level >= level), promotes[-1])
-    bonus = {s.id: s.value for s in (promote.add_stats or [])}
+    bonus = _ascension_bonus(detail, level)
     stats = {}
     for base in detail.upgrade.base_stats:
         if not base.prop_type or base.prop_type == "FIGHT_PROP_NONE":
@@ -809,10 +857,10 @@ def refresh_index():
     import unreleased
 
     unreleased.clear_cache()
-    cache = CACHE_DIR / "ambr-cache.db"
+    amber.forget()
     try:
-        cache.unlink(missing_ok=True)
-    except OSError:  # in use by a background request; ambr's own expiry still applies
+        (CACHE_DIR / "ambr-cache.db").unlink(missing_ok=True)  # (where earlier versions of the app kept the answers)
+    except OSError:
         pass
     return fetch_index()
 
@@ -823,9 +871,7 @@ def fetch_banners():
     import json
     import time
 
-    req = urllib.request.Request(BANNER_URL, headers={"User-Agent": "RecordBook/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.load(resp)
+    data = json.loads(net.get(BANNER_URL, {"User-Agent": "RecordBook/1.0"}))
     now = time.time()
     banners = []
     for b in data.get("banners") or []:
@@ -851,9 +897,7 @@ def fetch_wish_art():
     wiki's order (the date is in each picture's name: when that wish started)."""
     import json
 
-    req = urllib.request.Request(WISH_LIST_URL, headers={"User-Agent": "RecordBook/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        page = json.load(resp)["parse"]["text"]["*"]
+    page = json.loads(net.get(WISH_LIST_URL, {"User-Agent": "RecordBook/1.0"}, timeout=30))["parse"]["text"]["*"]
     # from the "Current" section (the page's contents table before it has headings of its own, which read as
     # phases and stopped the search before the banners); the older layout's "Event Wishes" otherwise
     start = page.find('id="Current"')
@@ -889,20 +933,28 @@ def fetch_wish_art():
 _UNCHECKED_IMAGE_HOSTS = ("https://static.wikia.nocookie.net/",)
 
 
+def _image_file(url):
+    return IMG_DIR / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".png")
+
+
+_not_there = set()  # addresses with no picture, so they aren't asked for again until the app is next opened
+
+
 def fetch_image(url):
     """Return image bytes from the disk cache or the web, or None if it doesn't exist."""
-    path = IMG_DIR / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".png")
+    if url in _not_there:
+        return None
+    path = _image_file(url)
     if path.exists():
         return path.read_bytes()
     headers = {"User-Agent": "RecordBook/1.0"}
     if "lunaris.moe" in url:
         headers["Referer"] = "https://gi.yatta.moe/"
-    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
+        data = net.get(url, headers, timeout=30)
     except urllib.error.HTTPError as e:
         if e.code == 404:
+            _not_there.add(url)
             return None
         raise
     except urllib.error.URLError as e:
@@ -915,12 +967,9 @@ def fetch_image(url):
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(req, timeout=30, context=context) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30, context=context) as resp:
             data = resp.read()
-    IMG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")  # never let a reader see a half-written file
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    net.save(path, data)
     return data
 
 
@@ -931,7 +980,17 @@ class _Bridge(QObject):
 
 _pool = ThreadPoolExecutor(max_workers=6)
 _bulk_pool = ThreadPoolExecutor(max_workers=4)  # database-page thumbnails, so they never delay what you're looking at
+_ahead_pool = ThreadPoolExecutor(max_workers=4)  # what's about to be needed (read_ahead)
 _bridge = None
+
+
+def read_ahead(char_ids):
+    """Download these characters' kits, side by side: reading them one after another then finds each on the disk."""
+    import unreleased
+
+    for char_id in char_ids:
+        if not unreleased.is_character(char_id):
+            _ahead_pool.submit(amber.ask, f"avatar/{char_id}")  # (one that fails is asked for again when it's read)
 
 
 def _deliver(callback, result, error):
@@ -942,9 +1001,30 @@ def _deliver(callback, result, error):
             raise
 
 
-def run_async(fn, callback, bulk=False):
-    """Run fn() on a worker thread, then callback(result, error) on the UI thread."""
+_held = None  # while the app starts: the work waiting for the window (see hold_background)
+
+
+def hold_background():
+    """The app is starting: run_async(…, after_start=True) waits for release_background()."""
+    global _held
+    _held = []
+
+
+def release_background():
+    """The window is up: start what was waiting for it."""
+    global _held
+    held, _held = _held or [], None
+    for fn, callback, bulk in held:
+        run_async(fn, callback, bulk)
+
+
+def run_async(fn, callback, bulk=False, after_start=False):
+    """Run fn() on a worker thread, then callback(result, error) on the UI thread. after_start: while the app
+    is starting, wait until its window is up (for downloads, which would slow the window down)."""
     global _bridge
+    if after_start and _held is not None:
+        _held.append((fn, callback, bulk))
+        return
     if _bridge is None:
         _bridge = _Bridge()
         _bridge.done.connect(_deliver)
@@ -997,6 +1077,11 @@ def when_loaded(urls, callback):
         _waiting.setdefault(url, []).append(one_done)
 
 
+def pending_images():
+    """The pictures asked for that haven't arrived yet."""
+    return list(_waiting)
+
+
 def load_pixmap(url, callback, fallback=None, bulk=False):
     """Call callback(QPixmap or None) once the image is available (immediately if cached).
 
@@ -1019,12 +1104,65 @@ def load_pixmap(url, callback, fallback=None, bulk=False):
     _start_fetch(url, fallback, bulk)
 
 
+BULK_MS = 8  # how long a pass of the event loop spends on pictures that came in from the bulk queue
+_bulk_done = deque()  # their deliveries still to make
+
+
+def _deliver_bulk():
+    """Hand over bulk pictures a few at a time: hundreds arriving together froze the window for over a second."""
+    until = time.perf_counter() + BULK_MS / 1000
+    while _bulk_done and time.perf_counter() < until:
+        _bulk_done.popleft()()
+    if _bulk_done:
+        QTimer.singleShot(BULK_MS, _deliver_bulk)
+
+
+def read_image(url):
+    """The picture at an address as a QImage (null if it can't be read), or None if there isn't one. For a worker thread.
+
+    A PNG (nearly all of them) is read from its file, and Qt is told it's a PNG. While Qt works out what kind of picture it
+    has, it locks the others out, and with one in Python's hands it then waits for Python: with the window reading a picture
+    at that moment, each waited for the other, and the app froze (now and then, as it started). QImage.fromData can't get
+    into that, but nothing else runs while it decodes (up to 0.1s for a splash art): for the few of another kind."""
+    data = fetch_image(url)
+    if not data:
+        return None
+    if not data.startswith(b"\x89PNG"):
+        return QImage.fromData(data)
+    reader = QImageReader(str(_image_file(url)))
+    reader.setAutoDetectImageFormat(False)
+    reader.setFormat(b"png")
+    return reader.read()
+
+
+ART_SHARE = 0.56  # the tallest splash art is drawn (Home's banner, in a maximised window), as a share of the screen
+_art_height = 0  # splash art is kept this tall (0: as it comes)
+
+
+def fit_art(screens):
+    """Keep splash art only as large as the sharpest of these screens can show it. Whole, each takes 8 MB, and there's one for every
+    logged character (they're all kept, so pointing at one in the DPS Log shows them at once)."""
+    global _art_height
+    _art_height = round(max(s.size().height() * s.devicePixelRatio() for s in screens) * ART_SHARE)
+
+
+def _fitted_art(url, image):
+    if _art_height and "UI_Gacha" in url and image.height() > _art_height and image.width() * _art_height / image.height() > 700:
+        return image.scaledToHeight(_art_height, Qt.SmoothTransformation)  # (a narrower one would pass for a portrait)
+    return image
+
+
 def _start_fetch(url, fallback, bulk):
     def fetch():
-        data = fetch_image(url)
-        if data is None and fallback:
-            data = fetch_image(fallback)
-        return QImage.fromData(data) if data else None  # decode off the UI thread
+        image = read_image(url)
+        if image is None and fallback:
+            image = read_image(fallback)
+        if image is None:
+            return None
+        # decoded, and turned into the format pictures are drawn in, off the UI thread (for splash art that second
+        # step alone takes tens of ms)
+        return image if image.isNull() else _fitted_art(url, image).convertToFormat(
+            QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32)
 
     def done(image, _error):
         if url in _pixmaps:  # the other queue's copy already delivered it
@@ -1035,4 +1173,9 @@ def _start_fetch(url, fallback, bulk):
         for cb in _waiting.pop(url, []):
             _deliver(lambda r, e, cb=cb: cb(r), pixmap, None)
 
-    run_async(fetch, done, bulk=bulk)
+    def queued(image, error):
+        _bulk_done.append(lambda: done(image, error))
+        if len(_bulk_done) == 1:
+            QTimer.singleShot(0, _deliver_bulk)
+
+    run_async(fetch, queued if bulk else done, bulk=bulk)

@@ -2,43 +2,36 @@
 
 Add a character (level, and the three talents, from now to the goal) or a weapon (level), and every goal
 lists the materials it needs. On the right: everything added up, and the domains open today. The goals'
-order is their priority (Reorder: drag and drop), and Home shows the top three.
+order is their priority (Reorder: drag and drop), and Home shows the first ones.
 """
 
 import uuid
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLayout,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QPushButton,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QLayout, QLineEdit,
+                               QListWidget, QListWidgetItem, QPlainTextEdit, QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate,
+                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 
 import gamedata
+import look
 import materials
 import servers
-from dialogs import CharacterSearchDialog, Popup, SearchPopup, _buttons, _field_label, _stars, confirm
-from widgets import RARITY_COLORS, FlowLayout, card_pixmap, clear_layout, section_header
+from dialogs import CharacterSearchDialog, PickBox, PickOne, Popup, confirm, constellation_row
+from depth import DeepFrame, Meter, PageGround, Raised, Scene, draw_folder, whole
+from look import Elided, Panel, Picture, label, push_button, rounded
+from search import matches
+from widgets import FlowLayout, clear_layout
 
 TASKS_KEY = "todo"
 OWNED_KEY = "todo_owned"  # {material id: how many you have}, taken off the summary's totals
-CARD_WIDTH = 330  # a goal's card
+CARD_WIDTH = 256  # a goal's card, at least
 PAUSED_OPACITY = 0.45  # a paused goal's card
 RENDER_BATCH_MS = 120  # goals that finish loading within this of each other are drawn together
 MAT_ICON = 40
-PORTRAIT = 80
-SUMMARY_WIDTH = 300
+ART, ART_TOP = 262, 112  # how high a goal's character stands, and the room for its levels beside them
+SIDE, SIDE_NARROW, NARROW = 352, 300, 1080  # the right side's width (with its margins), by the page's
+MATERIALS_SHOWN = 6  # rows of the materials altogether, before "Show all"
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 SHORT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -51,75 +44,85 @@ def short_count(n):
     return f"{n:,}"
 
 
-class MaterialTile(QWidget):
-    """A material's picture on its rarity background with how many are needed under it. With owned (the
-    summary), it shows how many are still needed, ✓ once you have enough, and clicking it asks how many
-    you have."""
+class MaterialTile(look.Lit, QAbstractButton):
+    """A material's picture on its rarity's colour with how many are still needed under it, ✓ once you have
+    enough; clicking it asks how many you have."""
 
-    clicked = Signal(int)
+    picked = Signal(int)
 
-    def __init__(self, item_id, count, size=MAT_ICON, owned=None, count_on_top=False, crafted=0):
+    def __init__(self, item_id, count, owned=0, crafted=0, size=MAT_ICON):
         """crafted: how many of owned are crafted from leftovers of the tier below (a ⚒ badge on the picture)."""
         super().__init__()
-        self.item_id = item_id
-        v = QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(0 if count_on_top else 1)
-        pic = QLabel()
-        pic.setFixedSize(size, size)
+        self.item_id, self._size = item_id, size
+        self._left = max(0, count - owned)
+        self._crafted = crafted
         rank = (materials.items().get(item_id) or {}).get("rank", 1)
-
-        def loaded(pm, pic=pic):
-            card = card_pixmap(pm, None, rank, size)
-            card.setDevicePixelRatio(2)
-            pic.setPixmap(card)
-
+        self._back = look.RARITY.get(rank)
+        self._picture = None
+        self.setFixedSize(size + 6, size + 22)
+        self.setCursor(Qt.PointingHandCursor)
+        name = materials.name(item_id)
+        have = f"have {owned - crafted:,} + craft {crafted:,}" if crafted else f"have {owned:,}"
+        self.setToolTip(f"{name}\nNeeded {count:,}, {have}, still needed {self._left:,}\nClick to enter how many you have")
+        self.setAccessibleName(f"{name}: {self._left:,} still needed")
         url = materials.icon_url(item_id)
         if url:
-            gamedata.load_pixmap(url, loaded)
-        v.addWidget(pic, 0, Qt.AlignHCenter)
-        if crafted:
-            badge = QLabel(f"⚒{short_count(crafted)}", pic)
-            badge.setObjectName("CraftBadge")
-            badge.adjustSize()
-            badge.move(0, size - badge.height())
-        name = materials.name(item_id)
-        if owned is None:
-            text, tip = short_count(count), f"{name}  × {count:,}"
-        else:
-            left = max(0, count - owned)
-            text = "✓" if not left else short_count(left)
-            have = f"have {owned - crafted:,} + craft {crafted:,}" if crafted else f"have {owned:,}"
-            tip = f"{name}\nNeeded {count:,}  ·  {have}  ·  still needed {left:,}\nClick to enter how many you have"
-            self.setCursor(Qt.PointingHandCursor)
-        label = QLabel(text)
-        label.setAlignment(Qt.AlignHCenter)
-        label.setObjectName("MatDone" if owned is not None and owned >= count else "MatCount")
-        if count_on_top:  # a dark tag as wide as the picture, under it (Genshin Center's planner style)
-            label.setObjectName("MatCountTopDone" if owned is not None and owned >= count else "MatCountTop")
-            label.setFixedWidth(size)
-            v.addWidget(label, 0, Qt.AlignHCenter)
-        else:
-            label.setFixedWidth(size + 6)
-            v.addWidget(label, 0, Qt.AlignHCenter)
-        for w in (pic, label, *pic.findChildren(QLabel)):
-            w.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setToolTip(tip)
-        self._clickable = owned is not None
+            gamedata.load_pixmap(url, self._loaded)
+        if self._picture is None:  # an empty tile until it's in
+            self._picture = look.tile_pixmap(None, size, 9, self._back)
+        self.clicked.connect(lambda: self.picked.emit(self.item_id))
 
-    def mouseReleaseEvent(self, event):
-        if self._clickable and event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit(self.item_id)
+    def _loaded(self, pm):
+        if pm is not None:
+            self._picture = look.tile_pixmap(pm, self._size, 9, self._back, whole=True)
+            self.update()
+
+    def paintEvent(self, _event):
+
+        p = look.painter(self)
+        tile = QRectF(3, 1, self._size, self._size)
+        if not self._left:  # (covered: it steps back)
+            p.setOpacity(0.55)
+        look.put(p, tile, self._picture)
+        p.setOpacity(1)
+        if self.underMouse() or self.hasFocus():
+            look.ring(p, tile, 9, 2, 1)
+        if self._crafted:
+            p.setFont(look.font(12, bold=True))
+            words = f"⚒{short_count(self._crafted)}"
+            badge = QRectF(tile.left(), tile.bottom() - 15, p.fontMetrics().horizontalAdvance(words) + 6, 15)
+            p.fillPath(rounded(look.snap(p, badge), 4, 4, 4, 4), QColor(look.CARD))
+            p.setPen(QColor(look.HIGHLIGHT))
+            p.drawText(badge, Qt.AlignCenter, words)
+        p.setPen(QColor(look.TEXT if self._left else look.HIGHLIGHT))
+        p.setFont(look.font(13, bold=True))
+        p.drawText(QRectF(0, tile.bottom() + 2, self.width(), 17), Qt.AlignCenter,
+                   short_count(self._left) if self._left else "✓")
+        p.end()
+
+
+class TileGrid(QWidget):
+    """Material tiles in so many columns, spread over the width."""
+
+    def __init__(self, tiles, columns):
+        super().__init__()
+        self.tiles, self.columns = tiles, columns
+        for tile in tiles:
+            tile.setParent(self)
+        self._high = (tiles[0].height() if tiles else 0) + 4
+        self.setFixedHeight(self._high * -(-len(tiles) // columns))
+        self.setMinimumWidth(columns * (tiles[0].width() if tiles else 0))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        for n, tile in enumerate(self.tiles):
+            row, column = divmod(n, self.columns)
+            step = (self.width() - tile.width() + 6) / max(1, self.columns - 1)
+            tile.move(round(column * step) - 3, row * self._high)
 
 
 INVENTORY_ICON = 64
 INVENTORY_GROUPS_PER_ROW = 2
-INVENTORY_HEADING_WIDTH = 220  # a group's heading wraps at this width (or its pictures', if wider)
-
-
-def _scaled_card(pm):
-    pm.setDevicePixelRatio(2)
-    return pm
 
 
 CROWN = 104319
@@ -319,37 +322,50 @@ def spend(owned, need):
     return {str(k): v for k, v in left.items() if v > 0}
 
 
-class FinishDialog(Popup):
-    """Remove/Done: "Subtract materials" (it's done: what it needs comes out of your inventory), "Remove only",
-    or Cancel. After exec(), subtract says which."""
+class Choice(look.Lit, QAbstractButton):
+    """One of a popup's answers: what it does, and what that means."""
 
-    def __init__(self, name, has_materials, parent=None):
-        super().__init__(parent, "Remove/Done", 460)
+    def __init__(self, title, about, main=False):
+        super().__init__()
+        self._title, self._about, self._main = title, about, main
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setFixedHeight(84 if main else 64)
+        self.setAccessibleName(f"{title}. {about}")
+
+    def paintEvent(self, _event):
+        p = look.painter(self, smooth=False)
+        active = self.underMouse() or self.hasFocus()
+        p.setPen(QPen(QColor(look.HIGHLIGHT), 2 if self._main else 1) if self._main or active else Qt.NoPen)
+        p.setBrush(QColor(look.mix(look.TILE, look.SOFT, 0.1) if active else look.TILE))
+        look.box(p, look.snap(p, self.rect()).adjusted(1, 1, -1, -1), 11)
+        look.write(p, look.font(14, bold=True), look.HIGHLIGHT if self._main else look.TEXT,
+                   QRectF(18, 11, self.width() - 60, 20), Qt.AlignVCenter, self._title)
+        look.write(p, look.font(13), look.SOFT,
+                   QRectF(18, 33, self.width() - 66, self.height() - 38), Qt.AlignTop | Qt.TextWordWrap, self._about)
+        look.chevron(p, self.width() - 24, self.height() / 2, "right", look.HIGHLIGHT if self._main or active else look.SOFT)
+        p.end()
+
+
+class FinishDialog(Popup):
+    """Done: use up the materials (what the goal needs comes out of your inventory), just remove the goal, or
+    cancel. After exec(), subtract says which. (A goal without materials is done without asking.)"""
+
+    def __init__(self, name, parent=None):
+        super().__init__(parent, f"Done with {name}?", 480, note="This takes it off your To Do List.")
         self.subtract = False
-        text = QLabel(f"Take <b>{name}</b> off the To Do List."
-                      + ("<br><br><b>Subtract materials</b>: it's done, so the materials it needs are taken out of "
-                         "your inventory (any it would craft, from the tier below).<br><b>Remove only</b>: your "
-                         "inventory stays as it is." if has_materials else ""))
-        text.setWordWrap(True)
-        self.body.addWidget(text)
-        self.body.addSpacing(6)
+        self.use = Choice("Use up the materials", "Takes what the goal needed out of your inventory, crafting from lower "
+                          "tiers where it has to.", main=True)
+        self.use.clicked.connect(lambda: self._close(True))
+        self.only = Choice("Just remove the goal", "Your inventory stays as it is.")
+        self.only.clicked.connect(lambda: self._close(False))
+        self.body.addWidget(self.use)
+        self.body.addWidget(self.only)
         row = QHBoxLayout()
         row.addStretch()
-        if has_materials:
-            subtract = QPushButton("Subtract materials")
-            subtract.setObjectName("Primary")
-            subtract.setCursor(Qt.PointingHandCursor)
-            subtract.clicked.connect(lambda: self._close(True))
-            row.addWidget(subtract)
-        remove = QPushButton("Remove only" if has_materials else "Remove")
-        remove.setObjectName("" if has_materials else "Primary")
-        remove.setCursor(Qt.PointingHandCursor)
-        remove.clicked.connect(lambda: self._close(False))
-        row.addWidget(remove)
-        cancel = QPushButton("Cancel")
-        cancel.setCursor(Qt.PointingHandCursor)
-        cancel.clicked.connect(self.reject)
-        row.addWidget(cancel)
+        self.cancel = push_button("Cancel", "LkTile", self.reject)
+        row.addWidget(self.cancel)
+        self.body.addSpacing(4)
         self.body.addLayout(row)
 
     def _close(self, subtract):
@@ -357,151 +373,119 @@ class FinishDialog(Popup):
         self.accept()
 
 
-def material_grid(counts, kind, covered, on_click, crafted=None):
-    """A goal's materials in their rows (material_rows), counts on top; covered ({material: how many you have
-    for this goal}) turns them into what's still needed, ✓ once there's enough."""
-    holder = QWidget()
-    v = QVBoxLayout(holder)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(4)
-
-    def tiles(row_items, centred=True):
-        row = QHBoxLayout()
-        row.setSpacing(4)
-        if centred:
-            row.addStretch()  # (each row centred in the card; in a column, they start at its left)
-        for item_id in row_items:
-            tile = MaterialTile(item_id, counts[item_id], owned=covered.get(item_id, 0), count_on_top=True,
-                                crafted=(crafted or {}).get(item_id, 0))
-            tile.clicked.connect(lambda i: on_click(i, tuple(counts)))  # (with the goal's materials)
-            row.addWidget(tile)
-        row.addStretch()
-        return row
-
+def goal_materials(counts, kind, covered, on_click, crafted=None):
+    """A goal's materials as tiles, in the order the game groups them (material_rows). covered ({material: how many
+    you have for this goal}) turns the counts into what's still needed."""
+    order = []
     for entry in material_rows(counts, kind):
-        if entry[0] == "columns":  # the two columns side by side, together centred in the card
-            columns = QHBoxLayout()
-            columns.setSpacing(16)
-            columns.addStretch()
-            for rows in entry[1:]:
-                if not rows:
-                    continue
-                col = QVBoxLayout()
-                col.setSpacing(4)
-                for row_items in rows:
-                    col.addLayout(tiles(row_items, centred=False))
-                col.addStretch()
-                columns.addLayout(col)
-            columns.addStretch()
-            v.addLayout(columns)
-        else:
-            v.addLayout(tiles(entry))
-    return holder
+        for row in (entry[1] + entry[2] if entry[0] == "columns" else [entry]):
+            order += row
+    tiles = []
+    for item_id in order:
+        tile = MaterialTile(item_id, counts[item_id], covered.get(item_id, 0), (crafted or {}).get(item_id, 0))
+        tile.picked.connect(lambda i: on_click(i, tuple(counts)))  # (with the goal's materials)
+        tiles.append(tile)
+    return TileGrid(tiles, 5)
 
 
-def materials_flow(counts, owned=None, on_click=None, counts_on_top=False, crafted=None):
-    """The materials as tiles that wrap; owned ({item: count}) shows what's still needed (the summary), crafted
-    ({item: count}) what leftovers of the tier below make up besides."""
-    holder = QWidget()
-    flow = FlowLayout(holder, spacing=4)
-    crafted = crafted or {}
-    for item_id in materials.sort_items([i for i, n in counts.items() if n > 0]):
-        made = crafted.get(item_id, 0)
-        tile = MaterialTile(item_id, counts[item_id],
-                            owned=None if owned is None else owned.get(str(item_id), 0) + made,
-                            count_on_top=counts_on_top, crafted=made)
-        if on_click:
-            tile.clicked.connect(on_click)
-        flow.addWidget(tile)
-    return holder
+class AmountBox(QSpinBox):
+    """How many of a material you have."""
+
+    def __init__(self, item_id, value, width):
+        super().__init__()
+        self.setObjectName("LkAmount")
+        self.setRange(0, 999_999_999)
+        self.setGroupSeparatorShown(True)
+        self.setAlignment(Qt.AlignCenter)  # (its step buttons stay, at no width: removed, the number vanishes)
+        self.setFixedSize(width, 32)
+        self.setValue(value)
+        self.setToolTip(f"How many {materials.name(item_id)} you have")
+        self.setAccessibleName(materials.name(item_id))
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self, self.selectAll)  # (typing replaces the number)
+
+
+def material_cell(item_id, value, width, tile=False):
+    """(widget, its amount box): a material's picture and name over how many you have. tile: on a tile of its own."""
+    cell = Panel(look.TILE, 12) if tile else QWidget()
+    v = look.vbox(cell, (6, 12 if tile else 0, 6, 12 if tile else 4), 6)
+    rank = (materials.items().get(item_id) or {}).get("rank", 1)
+    picture = Picture(materials.icon_url(item_id), INVENTORY_ICON, 12, look.RARITY.get(rank), whole=True)
+    picture.setToolTip(materials.name(item_id))
+    v.addWidget(picture, 0, Qt.AlignHCenter)
+    name = label(materials.name(item_id), "LkCellName")
+    name.setWordWrap(True)
+    name.setAlignment(Qt.AlignCenter)
+    name.setFixedWidth(width - 8)
+    name.setToolTip(materials.name(item_id))
+    v.addWidget(name, 0, Qt.AlignHCenter)
+    box = AmountBox(item_id, value, width - 24)
+    v.addWidget(box, 0, Qt.AlignHCenter)
+    cell.setFixedWidth(width)
+    cell.name = name
+    return cell, box
+
+
+def level_names(cells):
+    """Give every material's name the height the longest needs, so the boxes under them line up."""
+    for cell in cells:
+        cell.name.ensurePolished()
+    tallest = max((cell.name.heightForWidth(cell.name.width()) for cell in cells), default=0)
+    for cell in cells:
+        cell.name.setFixedHeight(tallest)
+
+
+FAMILY_NAMES = {"characterTalentMaterial": "Talent books", "characterandWeaponEnhancementMaterial": "Enemy drops",
+                "weaponAscensionMaterial": "Weapon ascension materials", "characterAscensionMaterial": "Gems"}
 
 
 class InventoryDialog(Popup):
     """How many of a material (and the others of its family, or the other drops of its boss: inventory_groups)
-    you have, in the app's usual popup: each group under its heading, side by side and centred, each material's
-    picture with its name and an amount box under it; Done saves."""
+    you have: each group under its heading, each material with an amount box; Save keeps them."""
 
     def __init__(self, item_id, owned, parent=None, context=()):
         groups = inventory_groups(item_id, context)
         self.items = [m for _, ids in groups for m in ids]
-        title = materials.name(groups[0][1][-1]) if len(groups) == 1 else "Boss Drops"
-        rows = [groups[i:i + INVENTORY_GROUPS_PER_ROW] for i in range(0, len(groups), INVENTORY_GROUPS_PER_ROW)]
-        super().__init__(parent, title, 380)
+        if len(groups) > 1:
+            title = "Boss drops"
+        elif len(self.items) > 1:
+            title = FAMILY_NAMES.get((materials.items().get(item_id) or {}).get("type"), materials.name(self.items[-1]))
+        else:
+            title = materials.name(item_id)
+        super().__init__(parent, title, 380, note="How many you have")
         self.inventory = {}
-        for groups_in_row in rows:  # two groups a row (a boss with three kinds of gems: two rows)
-            row = QHBoxLayout()
-            row.setSpacing(40)
+        wide = 130 if len(groups) == 1 else 108
+        for start in range(0, len(groups), INVENTORY_GROUPS_PER_ROW):  # (a boss with three kinds of gems: two rows)
+            row = look.hbox(spacing=28)
             row.addStretch()
-            for heading, ids in groups_in_row:
-                col = QVBoxLayout()
-                col.setSpacing(8)
-                grid = self._grid(ids, owned)
-                # the heading wraps to its group's width (a boss's name on its own line), never wider
-                width = max(grid.sizeHint().width(), INVENTORY_HEADING_WIDTH)
-                label = QLabel((heading or "Inventory").upper().replace("  ·  ", "\n"))
-                label.setObjectName("FieldLabel")
-                label.setAlignment(Qt.AlignCenter)
-                label.setWordWrap(True)
-                label.setFixedWidth(width)
-                col.addWidget(label, 0, Qt.AlignHCenter)
-                col.addLayout(grid)
-                col.setAlignment(grid, Qt.AlignHCenter)
-                col.addStretch()
-                row.addLayout(col)
+            beside = []
+            for heading, ids in groups[start:start + INVENTORY_GROUPS_PER_ROW]:
+                column = look.vbox(spacing=8)
+                room = len(ids) * wide + (len(ids) - 1) * 10
+                if len(groups) > 1:
+                    words = label((heading or "").replace("  ·  ", "\n"), "LkStrong")
+                    words.setWordWrap(True)
+                    words.setFixedWidth(max(room, 150))
+                    column.addWidget(words)
+                cells = look.hbox(spacing=10)
+                for material in ids:
+                    cell, self.inventory[material] = material_cell(material, owned.get(str(material), 0), wide, tile=True)
+                    cells.addWidget(cell)
+                    beside.append(cell)
+                if len(groups) > 1:
+                    cells.addStretch()
+                column.addStretch()
+                column.addLayout(cells)
+                row.addLayout(column)
             row.addStretch()
+            level_names(beside)
             self.body.addLayout(row)
-            self.body.addSpacing(8)
-        self.body.addSpacing(6)
-        self.body.addWidget(_buttons(self, "Done", "Cancel"))
+        self.foot("Save")
         # as wide as what's in it (it used to guess from the number of pictures, and a long heading got cut off)
-        self.panel.layout().activate()
-        self._box_size = (max(380, self.panel.layout().sizeHint().width()), None)
-        box = self.inventory[item_id]
-        box.setFocus()
-        box.selectAll()
-
-    def _grid(self, ids, owned):
-        from PySide6.QtWidgets import QSpinBox
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(6)
-        names = []
-        for col, material in enumerate(ids):
-            pic = QLabel()
-            pic.setFixedSize(INVENTORY_ICON, INVENTORY_ICON)
-            rank = (materials.items().get(material) or {}).get("rank", 1)
-            url = materials.icon_url(material)
-            if url:
-                gamedata.load_pixmap(url, lambda pm, pic=pic, rank=rank: pic.setPixmap(
-                    _scaled_card(card_pixmap(pm, None, rank, INVENTORY_ICON))))
-            pic.setToolTip(materials.name(material))
-            grid.addWidget(pic, 0, col, Qt.AlignHCenter)
-            name = QLabel(materials.name(material))
-            name.setObjectName("InventoryName")
-            name.setWordWrap(True)
-            name.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-            name.setFixedWidth(INVENTORY_ICON + 24)
-            names.append(name)
-            grid.addWidget(name, 1, col, Qt.AlignHCenter | Qt.AlignTop)
-            box = QSpinBox()
-            box.setObjectName("InventoryBox")
-            box.setRange(0, 999_999_999)
-            box.setAlignment(Qt.AlignCenter)  # (its step buttons stay, at no width: removed, the number vanishes)
-            box.setFixedWidth(INVENTORY_ICON + 24)
-            box.setValue(owned.get(str(material), 0))
-            box.setToolTip(f"How many {materials.name(material)} you have")
-            grid.addWidget(box, 2, col, Qt.AlignHCenter)
-            self.inventory[material] = box
-        # every name gets the height its wrapped lines need (a grid doesn't give wrapped labels their height, so
-        # a second line was cut off), all the same so the boxes under them line up
-        tallest = 0
-        for name in names:
-            name.ensurePolished()
-            tallest = max(tallest, name.heightForWidth(name.width()))
-        for name in names:
-            name.setFixedHeight(tallest)
-        return grid
+        self._box_size = (max(380, self.body.totalSizeHint().width()), None)
+        self.inventory[item_id].setFocus()
 
     def values(self):
         """{material: how many you have now}."""
@@ -530,26 +514,12 @@ def home_order(tasks, details, weekday):
     return sorted(tasks, key=lambda task: not open_today(task))  # (a stable sort keeps the priority order)
 
 
-class _Picker(SearchPopup):
-    """Search, then pick one item (self.chosen: its id)."""
-
-    def __init__(self, parent, placeholder, weapons=False):
-        super().__init__(parent, placeholder, weapons=weapons)
-        self.chosen = None
-
-    def accept(self):
-        item = self.picked()
-        if item is None:
-            return
-        self.chosen = item.data(Qt.UserRole)
-        super().accept()
-
-
-class WeaponPicker(_Picker):
+class WeaponPicker(PickOne):
     def __init__(self, weapons, parent=None):
-        super().__init__(parent, "Add weapon: search weapons…  (e.g. Homa, PJWS, EL, Nefer sig)", weapons=True)
+        super().__init__(parent, "Add a weapon: type its name, like Homa, PJWS or Nefer sig", weapons=True,
+                         tip="Type a character and \"sig\" to find their signature weapon")
         for w in sorted(weapons, key=lambda w: (-w.rarity, w.name)):
-            self.list.add(f"{w.name}\n{_stars(w.rarity)}  {gamedata.weapon_type_name(w.type)}", w.icon, w.id, rarity=w.rarity)
+            self.list.add(w.name, f"{w.rarity}-star {gamedata.weapon_type_name(w.type).lower()}", w.icon, w.id, rarity=w.rarity)
 
 
 def talent_boosts(boosts, constellation):
@@ -561,56 +531,75 @@ def talent_boosts(boosts, constellation):
     return added
 
 
+class _Arrow(QWidget):
+    """Between a level now and its goal; lit when there's something to do."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(24, 24)
+        self.on = False
+
+    def paintEvent(self, _event):
+        p = look.painter(self, smooth=False)
+        look.chevron(p, 12, 12, "right", look.HIGHLIGHT if self.on else look.SOFT)
+        p.end()
+
+
 class GoalDialog(Popup):
     """Current level and goal (and the three talents, for a character)."""
 
-    def __init__(self, title, steps, task, talents=True, parent=None):
-        super().__init__(parent, title, 460)
+    def __init__(self, info, steps, task, talents=True, parent=None):
+        super().__init__(parent, "", 520)
+        name, rarity = info.name if info else "Goal", getattr(info, "rarity", 4)
+        color = look.row(getattr(info, "element", None) or {5: "GEO", 4: "ELECTRO"}.get(rarity, "HYDRO"))
+        self.banner(f"{name}'s goal" if talents else name, "Where they are, and where you want them" if talents
+                    else "Its level now, and the one you want", color,
+                    Picture(getattr(info, "icon", None), 60, 12, None if talents else look.RARITY.get(rarity), whole=not talents))
         self.steps = steps
+        heads = look.hbox(margins=(0, 0, 14, 0), spacing=8)
+        heads.addStretch()
+        for text in ("Now", "Goal"):
+            words = label(text)
+            words.setFixedWidth(112)
+            heads.addWidget(words)
+            if text == "Now":
+                heads.addSpacing(32)
+        self.body.addLayout(heads)
+        self.body.setSpacing(8)
         labels = [materials.step_label(steps, i) for i in range(len(steps))]
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        grid.addWidget(QLabel(""), 0, 0)
-        for col, text in ((1, "Current"), (3, "Goal")):
-            head = QLabel(text)
-            head.setObjectName("FieldLabel")
-            grid.addWidget(head, 0, col)
-        self.level = self._pair(grid, 1, "Level", labels, task["level"])
-        self.talents = []
-        self.cons = None
+        self.level = self._pair("Level", labels, task["level"])
+        self.talents, self._constellation = [], task.get("constellation") or 0
         if talents:
-            for n, name in enumerate(materials.TALENT_NAMES):
-                self.talents.append(self._pair(grid, n + 2, name, [str(i) for i in range(1, 11)],
-                                               [x - 1 for x in task["talents"][n]]))
+            for n, talent in enumerate(materials.TALENT_NAMES):
+                self.talents.append(self._pair(talent, [str(i) for i in range(1, 11)], [x - 1 for x in task["talents"][n]]))
             # the constellation: C3 and C5 add 3 levels to a talent, shown on the card (the materials don't change)
-            grid.addWidget(QLabel("Constellation"), 5, 0)
-            self.cons = QComboBox()
-            self.cons.addItems([f"C{n}" for n in range(7)])
-            self.cons.setCurrentIndex(task.get("constellation") or 0)
+            self.body.addSpacing(4)
+            row = constellation_row(self._constellation, lambda n: setattr(self, "_constellation", n))
+            self.cons = row.box
             self.cons.setToolTip("C3 and C5 each raise a talent by 3 (shown highlighted on the card)")
-            grid.addWidget(self.cons, 5, 1)
-        self.body.addLayout(grid)
-        self.body.addSpacing(6)
-        self.body.addWidget(_buttons(self, "Save"))
+            self.body.addLayout(row)
+        self.foot("Save")
 
-    @staticmethod
-    def _pair(grid, row, label, options, values):
-        grid.addWidget(QLabel(label), row, 0)
-        boxes = []
-        for col, value in ((1, values[0]), (3, values[1])):
-            box = QComboBox()
-            box.addItems(options)
-            box.setCurrentIndex(max(0, min(len(options) - 1, value)))
-            grid.addWidget(box, row, col)
-            boxes.append(box)
-        arrow = QLabel("→")
-        arrow.setAlignment(Qt.AlignCenter)
-        grid.addWidget(arrow, row, 2)
-        start, end = boxes
-        start.currentIndexChanged.connect(lambda i: end.currentIndex() < i and end.setCurrentIndex(i))
-        end.currentIndexChanged.connect(lambda i: start.currentIndex() > i and start.setCurrentIndex(i))
-        return boxes
+    def _pair(self, name, options, values):
+        tile = Panel(look.TILE, 12)
+        row = look.hbox(tile, (14, 7, 14, 7), 8)
+        row.addWidget(label(name, "LkStrong"), 1)
+        start, end = (PickBox(options, max(0, min(len(options) - 1, value)), f"{name}, {when}", 112)
+                      for value, when in zip(values, ("now", "the goal")))
+        arrow = _Arrow()
+        for piece in (start, arrow, end):
+            row.addWidget(piece)
+
+        def changed():
+            arrow.on = end.currentIndex() > start.currentIndex()
+            arrow.update()
+            end.boost(arrow.on)
+
+        start.currentIndexChanged.connect(lambda i: (end.currentIndex() < i and end.setCurrentIndex(i), changed()))
+        end.currentIndexChanged.connect(lambda i: (start.currentIndex() > i and start.setCurrentIndex(i), changed()))
+        changed()
+        self.body.addWidget(tile)
+        return [start, end]
 
     def values(self):
         level = [self.level[0].currentIndex(), self.level[1].currentIndex()]
@@ -618,32 +607,95 @@ class GoalDialog(Popup):
         return level, talents
 
     def constellation(self):
-        return self.cons.currentIndex() if self.cons else 0
+        return self._constellation
+
+
+class _PriorityRows(QStyledItemDelegate):
+    """Draws a goal in the priority list."""
+
+    def __init__(self, view, pictures):
+        super().__init__(view)
+        self._pictures = pictures  # goal id -> its picture
+
+    def sizeHint(self, _option, _index):
+        return QSize(100, 60)
+
+    def paint(self, p, option, index):
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        area = QRectF(option.rect).adjusted(1, 1, -1, -5)
+        on, hover = option.state & QStyle.State_Selected, option.state & QStyle.State_MouseOver
+        p.setPen(QPen(QColor(look.HIGHLIGHT), 2 if on else 1) if on or hover else Qt.NoPen)
+        p.setBrush(QColor(look.CARD if on else look.TILE))
+        look.box(p, area, 12)
+        middle = area.center().y()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(look.SOFT))
+        for row in range(3):
+            for column in range(2):
+                p.drawEllipse(QRectF(area.left() + 13 + column * 6, middle - 7.5 + row * 6, 3, 3))
+        tag = index.data(Qt.UserRole + 2)
+        look.write(p, look.font(14, bold=True), look.SOFT,
+                   QRectF(area.left() + 30, area.top(), 28, area.height()), Qt.AlignCenter, str(index.row() + 1))
+        spot = QRectF(area.left() + 66, middle - 19, 38, 38)
+        pm = self._pictures.get(index.data(Qt.UserRole))
+        if pm is not None:
+            look.put(p, spot, pm)
+        else:
+            p.fillPath(rounded(look.snap(p, spot), 9, 9, 9, 9), QColor(look.mix(look.TILE, look.SOFT, 0.12)))
+        room = area.width() - 116 - (112 if tag else 14)
+        p.setPen(QColor(look.TEXT))
+        line = QRectF(area.left() + 116, middle - 20, room, 21)
+        p.drawText(line, Qt.AlignVCenter, p.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight, int(room)))
+        look.write(p, look.font(13), look.SOFT,
+                   QRectF(area.left() + 116, middle + 1, room, 18), Qt.AlignVCenter, index.data(Qt.UserRole + 1))
+        if tag:
+            p.setFont(look.font(12, bold=True))
+            wide = p.fontMetrics().horizontalAdvance(tag) + 24
+            box = QRectF(area.right() - 12 - wide, middle - 12, wide, 24)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(look.TILE if on else look.CARD))
+            look.box(p, box, 12)
+            p.setPen(QColor(look.SOFT if tag == "Paused" else look.HIGHLIGHT))
+            p.drawText(box, Qt.AlignCenter, tag)
+        p.restore()
 
 
 class ReorderDialog(Popup):
     """The goals as a list to drag into priority order (top = most important)."""
 
     def __init__(self, rows, parent=None):
-        super().__init__(parent, "Priority", 440, 560)
-        hint = QLabel("Drag the goals into order: the top three show on Home.")
-        hint.setWordWrap(True)
-        hint.setObjectName("EndGameMuted")
-        self.body.addWidget(hint)
+        """rows: [(goal id, name, what it is, picture address, rarity, whether it's a portrait, its tag)]."""
+        super().__init__(parent, "Priority", 500, 640, note="Drag into order. Home puts goals with a domain open today first.")
+        self.body.setContentsMargins(24, 18, 14, 22)
         self.list = QListWidget()
+        self.list.setObjectName("LkResults")
         self.list.setDragDropMode(QAbstractItemView.InternalMove)
         self.list.setDefaultDropAction(Qt.MoveAction)
-        self.list.setIconSize(QSize(40, 40))
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setCursor(Qt.OpenHandCursor)
-        for task_id, text, icon_url, rarity in rows:
-            item = QListWidgetItem(text)
+        self.list.viewport().setAttribute(Qt.WA_Hover)
+        pictures = {}
+        self.list.setItemDelegate(_PriorityRows(self.list, pictures))
+        for task_id, name, kind, url, rarity, portrait, tag in rows:
+            item = QListWidgetItem(name)
             item.setData(Qt.UserRole, task_id)
+            item.setData(Qt.UserRole + 1, kind)
+            item.setData(Qt.UserRole + 2, tag)
             self.list.addItem(item)
-            if icon_url:
-                gamedata.load_pixmap(icon_url, lambda pm, item=item, rarity=rarity:
-                                     pm and item.setIcon(QIcon(card_pixmap(pm, None, rarity, 40))))
+            if url:
+                def loaded(pm, task_id=task_id, rarity=rarity, portrait=portrait):
+                    if pm is not None:
+                        pictures[task_id] = look.tile_pixmap(pm, 38, 9, None if portrait else look.RARITY.get(rarity),
+                                                             whole=not portrait)
+                        self.list.viewport().update()
+
+                gamedata.load_pixmap(url, loaded)
         self.body.addWidget(self.list, 1)
-        self.body.addWidget(_buttons(self, "Save"))
+        self.foot("Save")
+        self.body.itemAt(self.body.count() - 1).layout().setContentsMargins(0, 0, 10, 0)
 
     def order(self):
         return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
@@ -652,24 +704,24 @@ class ReorderDialog(Popup):
 NOTE_PICTURE = 56  # a note's pictures
 
 
-class MaterialPicker(_Picker):
+class MaterialPicker(PickOne):
     """Search, then pick a material (for a note's pictures)."""
 
     def __init__(self, parent=None):
-        super().__init__(parent, "Add material: search materials…  (e.g. Diligence, Agnidus, Crown)")
+        super().__init__(parent, "Add a material: type its name, like Diligence, Agnidus or Crown")
         for item_id, item in sorted(materials.items().items(), key=lambda pair: (pair[1]["name"], pair[0])):
             if item.get("type") in MATERIAL_TYPES or str(item.get("type")).startswith("localSpecialty"):
-                self.list.add(f"{item['name']}\n{_stars(item.get('rank', 1))}", materials.icon_url(item_id), item_id,
+                self.list.add(item["name"], f"{item.get('rank', 1)}-star material", materials.icon_url(item_id), item_id,
                               rarity=item.get("rank", 1))
 
 
-class ArtifactPicker(_Picker):
+class ArtifactPicker(PickOne):
     """Search, then pick an artifact set (for a note's pictures)."""
 
     def __init__(self, artifacts, parent=None):
-        super().__init__(parent, "Add artifact: search artifact sets…  (e.g. Emblem, Codex, NO)")
+        super().__init__(parent, "Add an artifact set: type its name, like Emblem, Codex or NO")
         for a in sorted(artifacts, key=lambda a: (-a.rarity, a.name)):
-            self.list.add(f"{a.name}\n{_stars(a.rarity)}", a.icon, a.id, rarity=a.rarity)
+            self.list.add(a.name, f"Artifact set, {a.rarity}-star", a.icon, a.id, rarity=a.rarity)
 
 
 MATERIAL_TYPES = {"commonCurrency", "characterEXPMaterial", "weaponEnhancementMaterial", "characterLevelUpMaterial",
@@ -682,98 +734,64 @@ INVENTORY_SHOWN = 60  # the most materials the inventory popup lists at once (se
 
 class AllInventoryDialog(Popup):
     """Everything you've entered as owned, and any other material by search, each with an amount box. Clear all
-    empties it (after asking); Done saves."""
+    empties it (after asking); Save keeps it."""
 
     def __init__(self, owned, parent=None):
-        from PySide6.QtWidgets import QLineEdit
-
-        super().__init__(parent, "Inventory", 780, 640)
-        self.amounts = {int(k): v for k, v in owned.items() if v}  # material -> how many (what Done saves)
+        super().__init__(parent, "Inventory", 800, 580, note="What you already have. Goals only ask for the rest.")
+        self.body.setContentsMargins(24, 18, 14, 22)  # (the scrollbar is beyond the rest)
+        self.amounts = {int(k): v for k, v in owned.items() if v}  # material -> how many (what Save keeps)
         self.levelling = [i for i in materials.sort_items(list(materials.items()))
                           if (materials.items()[i].get("type") in MATERIAL_TYPES
                               or str(materials.items()[i].get("type")).startswith("localSpecialty"))]
-        bar = QHBoxLayout()
-        self.search = QLineEdit(placeholderText="Search any material…  (e.g. Diligence, Agnidus, Mora)")
+        bar = look.hbox(margins=(0, 0, 10, 4), spacing=10)
+        self.search = QLineEdit(placeholderText="Search any material to add it, like Diligence, Agnidus or Mora")
+        self.search.setObjectName("LkInput")
+        self.search.setMinimumHeight(40)
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda _: self._show())
         bar.addWidget(self.search, 1)
-        clear = QPushButton("Clear all")
-        clear.setObjectName("DeleteRun")
-        clear.setCursor(Qt.PointingHandCursor)
-        clear.setAutoDefault(False)
-        clear.setToolTip("Set every material you've entered back to 0")
-        clear.clicked.connect(self._clear)
+        clear = push_button("Clear all", "LkDanger", self._clear, "Set every material you've entered back to 0")
         bar.addWidget(clear)
         self.body.addLayout(bar)
-        self.note = _muted("")
-        self.body.addWidget(self.note)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll = look.scroll_area()
         host = QWidget()
-        self.flow = FlowLayout(host, spacing=10)
-        scroll.setWidget(host)
-        self.body.addWidget(scroll, 1)
-        self.body.addWidget(_buttons(self, "Done", "Cancel"))
+        self.flow = FlowLayout(host, spacing=2)
+        self.scroll.setWidget(host)
+        self.body.addWidget(self.scroll, 1)
+        self.empty = label("", "LkTitle")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.body.addWidget(self.empty, 1)
+        self.foot("Save")
+        self.body.itemAt(self.body.count() - 1).layout().setContentsMargins(0, 0, 10, 0)
         self._show()
         self.search.setFocus()
 
     def _show(self):
-        from search import matches
-
         clear_layout(self.flow)
         text = self.search.text().strip()
         if text:
             found = [i for i in self.levelling if matches(text, materials.name(i))]
         else:  # what you have
             found = [i for i in self.levelling if self.amounts.get(i)]
-        self.note.setText(
-            (f"{len(found)} found" + (f", the first {INVENTORY_SHOWN} shown: search more closely" if len(found) > INVENTORY_SHOWN else ""))
-            if text else "Your materials. Search to add any other." if found
-            else "Nothing entered yet. Search for a material to add it.")
+        self.note.setText("What you already have. Goals only ask for the rest." if not text
+                          else f"{len(found)} found, the first {INVENTORY_SHOWN} shown: search more closely"
+                          if len(found) > INVENTORY_SHOWN else f"{len(found)} found")
+        self.empty.setText("No matches" if text else "Nothing entered yet. Search for a material to add it.")
+        self.empty.setVisible(not found)
+        self.scroll.setVisible(bool(found))
+        cells = []
         for item_id in found[:INVENTORY_SHOWN]:
-            self.flow.addWidget(self._cell(item_id))
-
-    def _cell(self, item_id):
-        from PySide6.QtWidgets import QSpinBox
-
-        cell = QWidget()
-        cell.setFixedWidth(INVENTORY_ICON + 30)
-        v = QVBoxLayout(cell)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(3)
-        rank = (materials.items().get(item_id) or {}).get("rank", 1)
-        pic = QLabel()
-        pic.setFixedSize(INVENTORY_ICON, INVENTORY_ICON)
-        url = materials.icon_url(item_id)
-        if url:
-            gamedata.load_pixmap(url, lambda pm, pic=pic: pm and pic.setPixmap(
-                _scaled_card(card_pixmap(pm, None, rank, INVENTORY_ICON))))
-        v.addWidget(pic, 0, Qt.AlignHCenter)
-        name = QLabel(materials.name(item_id))
-        name.setObjectName("InventoryName")
-        name.setWordWrap(True)
-        name.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        name.setFixedWidth(INVENTORY_ICON + 30)
-        name.ensurePolished()
-        name.setFixedHeight(name.heightForWidth(name.width()))
-        v.addWidget(name)
-        box = QSpinBox()
-        box.setObjectName("InventoryBox")
-        box.setRange(0, 999_999_999)
-        box.setAlignment(Qt.AlignCenter)
-        box.setFixedWidth(INVENTORY_ICON + 24)
-        box.setValue(self.amounts.get(item_id, 0))
-        box.valueChanged.connect(lambda n, i=item_id: self.amounts.__setitem__(i, n))
-        v.addWidget(box, 0, Qt.AlignHCenter)
-        v.addStretch()
-        return cell
+            cell, box = material_cell(item_id, self.amounts.get(item_id, 0), 103)
+            box.valueChanged.connect(lambda n, i=item_id: self.amounts.__setitem__(i, n))
+            cells.append(cell)
+        level_names(cells)
+        for cell in cells:
+            self.flow.addWidget(cell)
 
     def _clear(self):
         if not any(self.amounts.values()):
             return
-        if confirm(self, "Clear all", "Set every material you've entered back to 0? (Saved when you press Done.)",
+        if confirm(self, "Clear your inventory?", "This sets every material you've entered back to 0, once you press Save.",
                    "Clear all"):
             self.amounts = {}
             self.search.clear()
@@ -796,16 +814,35 @@ def picture_info(index, picture):
     return (info.icon, info.rarity, info.name) if info else (None, 1, "?")
 
 
-def picture_tile(index, picture, size=NOTE_PICTURE):
-    """A note's picture on its rarity background, named in its tooltip."""
-    url, rarity, name = picture_info(index, picture)
-    pic = QLabel()
-    pic.setFixedSize(size, size)
-    pic.setToolTip(name)
-    if url:
-        gamedata.load_pixmap(url, lambda pm, pic=pic: pm and pic.setPixmap(_scaled_card(card_pixmap(pm, None, rarity,
-                                                                                                     size))))
-    return pic
+class NotePicture(look.Lit, QAbstractButton):
+    """A note's picture in its editor; clicking it takes it off."""
+
+    def __init__(self, index, picture):
+        super().__init__()
+        url, rarity, name = picture_info(index, picture)
+        self.setFixedSize(NOTE_PICTURE, NOTE_PICTURE)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(f"{name}\nClick to take it off")
+        self.setAccessibleName(f"Take off {name}")
+        portrait = picture.get("kind") == "character"
+        look_ = (NOTE_PICTURE, 12, None if portrait else look.RARITY.get(rarity))
+        self._pm = look.tile_pixmap(None, *look_)
+        if url:
+            def loaded(pm):
+                if pm is not None:
+                    self._pm = look.tile_pixmap(pm, *look_, whole=not portrait)
+                    self.update()
+
+            gamedata.load_pixmap(url, loaded)
+
+    def paintEvent(self, _event):
+        p = look.painter(self)
+        area = look.snap(p, self.rect())
+        look.put(p, area, self._pm)
+        if self.underMouse() or self.hasFocus():
+            p.fillPath(rounded(look.snap(p, area), 12, 12, 12, 12), QColor(8, 9, 13, 150))
+            look.write(p, look.font(19, bold=True), "#ffffff", area, Qt.AlignCenter, "✕")
+        p.end()
 
 
 class NoteDialog(Popup):
@@ -813,57 +850,54 @@ class NoteDialog(Popup):
     to take it off)."""
 
     def __init__(self, index, note=None, parent=None):
-        from PySide6.QtWidgets import QLineEdit, QPlainTextEdit
-
-        super().__init__(parent, "Edit note" if note else "Add note", 520)
+        super().__init__(parent, "Edit note" if note else "Add note", 560)
         note = note or {}
         self.index = index
         self.pictures = list(note.get("pictures") or [])
-        self.body.addWidget(_field_label("TITLE"))
-        self.title = QLineEdit(note.get("title", ""), placeholderText="e.g. Farm for Mavuika")
-        self.body.addWidget(self.title)
-        self.body.addWidget(_field_label("NOTE"))
+        self.title_box = QLineEdit(note.get("title", ""), placeholderText="Title, like Farm for Mavuika")
+        self.title_box.setObjectName("LkTitleInput")
+        self.body.addWidget(self.title_box)
+        paper = Panel(look.TILE, 12)
+        inside = look.vbox(paper, (14, 11, 8, 11))
         self.text = QPlainTextEdit(note.get("text", ""))
-        self.text.setPlaceholderText("Anything to remember…")
-        self.text.setMinimumHeight(110)
-        self.body.addWidget(self.text)
-        self.body.addWidget(_field_label("PICTURES"))
+        self.text.setObjectName("LkNotes")
+        self.text.setPlaceholderText("Anything to remember")
+        self.text.setTabChangesFocus(True)
+        self.text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # (its lines wrap)
+        self.text.setFixedHeight(108)
+        inside.addWidget(self.text)
+        self.body.addWidget(paper)
+        head = look.hbox(spacing=14)
+        head.addWidget(label("Pictures", "LkTitle"))
+        self.picture_note = label("")
+        head.addWidget(self.picture_note, 1)
+        self.body.addSpacing(2)
+        self.body.addLayout(head)
         self.picture_row = QWidget()
-        self.picture_flow = FlowLayout(self.picture_row, spacing=6)
+        self.picture_flow = FlowLayout(self.picture_row, spacing=8)
         self.body.addWidget(self.picture_row)
-        adds = QHBoxLayout()
-        adds.setSpacing(6)
+        adds = look.hbox(spacing=8)
         for text, slot in (("+ Character", self._add_character), ("+ Weapon", self._add_weapon),
                            ("+ Artifact", self._add_artifact), ("+ Material", self._add_material)):
-            btn = QPushButton(text)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setAutoDefault(False)
-            btn.clicked.connect(slot)
-            adds.addWidget(btn)
+            button = push_button(text, "LkTileSmall", slot)
+            button.setMinimumHeight(32)
+            adds.addWidget(button)
         adds.addStretch()
         self.body.addLayout(adds)
-        self.body.addSpacing(6)
-        self.body.addWidget(_buttons(self, "Save"))
+        self.body.addSpacing(4)
+        self.foot("Save")
         self._show_pictures()
-        self.title.setFocus()
+        self.title_box.setFocus()
 
     def _show_pictures(self):
         clear_layout(self.picture_flow)
-        if not self.pictures:
-            self.picture_flow.addWidget(_muted("None yet"))
         for picture in self.pictures:
-            button = QPushButton()
-            button.setObjectName("NotePicture")
-            button.setCursor(Qt.PointingHandCursor)
-            button.setFixedSize(NOTE_PICTURE, NOTE_PICTURE)
-            inner = QVBoxLayout(button)
-            inner.setContentsMargins(0, 0, 0, 0)
-            tile = picture_tile(self.index, picture)
-            tile.setAttribute(Qt.WA_TransparentForMouseEvents)
-            inner.addWidget(tile)
-            button.setToolTip(f"{tile.toolTip()}\nClick to take it off")
+            button = NotePicture(self.index, picture)
             button.clicked.connect(lambda _=False, p=picture: self._remove(p))
             self.picture_flow.addWidget(button)
+        self.picture_row.setVisible(bool(self.pictures))
+        self.picture_note.setText("Click one to take it off" if self.pictures else "None yet")
+        self.refit()
 
     def _remove(self, picture):
         self.pictures.remove(picture)
@@ -901,12 +935,14 @@ class NoteDialog(Popup):
             self._add("material", dialog.chosen)
 
     def values(self):
-        return {"title": self.title.text().strip(), "text": self.text.toPlainText().strip(),
+        return {"title": self.title_box.text().strip(), "text": self.text.toPlainText().strip(),
                 "pictures": self.pictures}
 
 
-class TodoPage(QWidget):
+class TodoPage(look.Page):
     message = Signal(str)
+    done = Signal(str)  # something that worked
+    undoable = Signal(str, object)  # something was taken away, and what puts it back
     changed = Signal()  # goals added, edited, done or reordered (Home lists the top three)
 
     def __init__(self, store):
@@ -916,63 +952,53 @@ class TodoPage(QWidget):
         self.server = store.get_setting("server", servers.DEFAULT)
         self.tasks = store.get_setting(TASKS_KEY, []) or []
         self.details = {}  # task id -> {"steps", "costs", "days"} or {"error"}
+        self._render_due = False  # drawn again in a moment (_render_soon)
+        self._render_pending = False  # out of date, but not on screen: drawn when it's shown
         self._domains_ready = False  # True once the domain schedule is loaded (None: it couldn't be)
 
-        v = QVBoxLayout(self)
-        v.setContentsMargins(28, 22, 28, 20)
-        v.setSpacing(10)
-        head, self.count_label = section_header("To Do List")
-        v.addWidget(head)
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-        for text, slot, tip in (("+ Add Character", self._add_character, "Plan a character's level and talents"),
-                                ("+ Add Weapon", self._add_weapon, "Plan a weapon's level"),
-                                ("+ Add Note", self._add_note,
-                                 "A note of your own, with pictures of characters, weapons or materials")):
-            btn = QPushButton(text)
-            btn.setObjectName("Primary")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            bar.addWidget(btn)
+        self._show_all = False  # every material altogether, not just the first rows
+        layout = look.hbox(self, 0, 0)
+        left = look.vbox(margins=(24, 6, 14, 0), spacing=12)
+        bar = look.hbox(margins=(0, 0, 10, 0), spacing=8)  # (the list's scrollbar is beyond this)
+        bar.addWidget(label("To Do List", "LkHeading"))
+        self.count_label = label()
+        bar.addSpacing(4)
+        bar.addWidget(self.count_label)
         bar.addStretch()
-        inventory = QPushButton("Inventory")
-        inventory.setCursor(Qt.PointingHandCursor)
-        inventory.setToolTip("Every material you've entered, and any other by search (Clear all is in there too)")
-        inventory.clicked.connect(self._open_inventory)
-        bar.addWidget(inventory)
-        reorder = QPushButton("↕  Reorder")
-        reorder.setCursor(Qt.PointingHandCursor)
-        reorder.setToolTip("Drag and drop the goals into priority order (the top three show on Home)")
-        reorder.clicked.connect(self._reorder)
-        bar.addWidget(reorder)
-        v.addLayout(bar)
-
-        columns = QHBoxLayout()
-        columns.setSpacing(12)
-        self.list_scroll = QScrollArea()
-        self.list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # the cards wrap instead
-        self.list_scroll.setWidgetResizable(True)
-        self.list_scroll.setFrameShape(QFrame.NoFrame)
-        host = QWidget()
-        self.list_layout = QVBoxLayout(host)
-        self.list_layout.setContentsMargins(0, 0, 8, 0)
-        self.list_layout.setSpacing(8)
+        for text, name, slot, tip in (
+                ("Reorder", "LkTile", self._reorder, "Drag and drop the goals into priority order (Home shows the first ones)"),
+                ("+ Note", "LkTile", self._add_note, "A note of your own, with pictures of characters, weapons or materials"),
+                ("+ Weapon", "LkTile", self._add_weapon, "Plan a weapon's level"),
+                ("+ Character", "LkRaised", self._add_character, "Plan a character's level and talents (Ctrl+N)")):
+            bar.addWidget(push_button(text, name, slot, tip))
+        left.addLayout(bar)
+        self.list_scroll = look.scroll_area()  # the cards wrap instead
+        host = PageGround()
+        self.list_layout = look.vbox(host, (0, 0, 0, 20), 8)
         self.list_scroll.setWidget(host)
-        columns.addWidget(self.list_scroll, 1)
+        left.addWidget(self.list_scroll, 1)
+        layout.addLayout(left, 1)
 
-        self.summary_scroll = QScrollArea()
-        self.summary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.summary_scroll.setWidgetResizable(True)
-        self.summary_scroll.setFrameShape(QFrame.NoFrame)
-        self.summary_scroll.setFixedWidth(SUMMARY_WIDTH)
-        side = QWidget()
-        self.summary = QVBoxLayout(side)
-        self.summary.setContentsMargins(0, 0, 8, 0)
-        self.summary.setSpacing(8)
+        self.side = QFrame()
+        self.side.setObjectName("LkSide")
+        s = look.vbox(self.side, (24, 6, 24, 0), 16)
+        s.addWidget(push_button("Inventory", "LkGlass", self._open_inventory,
+                            "Every material you've entered, and any other by search (Clear all is in there too)"))
+        self.summary_scroll = look.scroll_area(bar=False)  # (the wheel scrolls it)
+        side = PageGround()
+        self.summary = look.vbox(side, (0, 0, 0, 20), 8)
         self.summary_scroll.setWidget(side)
-        columns.addWidget(self.summary_scroll)
-        v.addLayout(columns, 1)
+        s.addWidget(self.summary_scroll, 1)
+        layout.addWidget(self.side)
+        self.side.setFixedWidth(SIDE)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = SIDE_NARROW if self.width() < NARROW else SIDE
+        self.count_label.setVisible(width == SIDE)  # (the buttons need the room)
+        if width != self.side.width():
+            self.side.setFixedWidth(width)
+            QTimer.singleShot(0, self._render)  # (fewer materials to a row)
 
     # ----- outside -----
     def set_index(self, index):
@@ -1034,7 +1060,7 @@ class TodoPage(QWidget):
 
     def _render_soon(self):
         """Redraw (and tell Home) once the goals that are loading have had a moment to arrive together."""
-        if getattr(self, "_render_due", False):
+        if self._render_due:
             return
         self._render_due = True
 
@@ -1071,6 +1097,13 @@ class TodoPage(QWidget):
 
         gamedata.run_async(work, done)
 
+    def warm_pictures(self):
+        """Have the goals' material pictures ready for when the page is opened."""
+        for item_id in {i for detail in self.details.values() for i in materials.total(detail.get("costs") or {})}:
+            url = materials.icon_url(item_id)
+            if url:
+                gamedata.load_pixmap(url, lambda pm: None, bulk=True)
+
     # ----- adding, editing, finishing -----
     def _add_character(self):
         if not self.index:
@@ -1095,7 +1128,7 @@ class TodoPage(QWidget):
             self.tasks.append(note)
             self._save()
             self._render()
-            self.message.emit("Added a note to the To Do List")
+            self.done.emit("Added a note to the To Do List")
 
     def _note_info(self, task):
         """What Home shows a note as (name, icon, rarity, like a character's or weapon's info)."""
@@ -1145,13 +1178,13 @@ class TodoPage(QWidget):
                 self._save()
                 self._load(task)
                 info = self._info(task)
-                self.message.emit(f"Added {info.name if info else 'goal'} to the To Do List")
+                self.done.emit(f"Added {info.name if info else 'goal'} to the To Do List")
 
         gamedata.run_async(work, done)
 
     def _edit(self, task, steps):
         info = self._info(task)
-        dialog = GoalDialog(info.name if info else "Goal", steps, task, task["kind"] == "character", self)
+        dialog = GoalDialog(info, steps, task, task["kind"] == "character", self)
         if not dialog.exec():
             return False
         task["level"], talents = dialog.values()
@@ -1180,32 +1213,55 @@ class TodoPage(QWidget):
         """Remove/Done: take the goal off the list, and (if asked) the materials it needs out of the inventory."""
         name = self._task_name(task)
         need = materials.total((self.details.get(task["id"]) or {}).get("costs") or {})
-        dialog = FinishDialog(name, bool(need) and task["kind"] != "note", self)
-        if not dialog.exec():
-            return
-        if dialog.subtract:
-            owned = self.store.get_setting(OWNED_KEY, {}) or {}
-            self.store.set_setting(OWNED_KEY, spend(owned, need))
+        used = {}  # {material id (str): how many came out of the inventory}
+        if need and task["kind"] != "note":
+            dialog = FinishDialog(name, self)
+            if not dialog.exec():
+                return
+            if dialog.subtract:
+                owned = self.store.get_setting(OWNED_KEY, {}) or {}
+                left = spend(owned, need)
+                used = {k: n - left.get(k, 0) for k, n in owned.items() if n != left.get(k, 0)}
+                self.store.set_setting(OWNED_KEY, left)
+        at = next(n for n, t in enumerate(self.tasks) if t["id"] == task["id"])
         self.tasks = [t for t in self.tasks if t["id"] != task["id"]]
-        self.details.pop(task["id"], None)
+        details = self.details.pop(task["id"], None)
+
+        def undo():
+            if used:  # (added back, rather than set: some may have been entered since)
+                owned = self.store.get_setting(OWNED_KEY, {}) or {}
+                self.store.set_setting(OWNED_KEY, {**owned, **{k: owned.get(k, 0) + n for k, n in used.items()}})
+            self.tasks.insert(at, task)
+            if details is not None:
+                self.details[task["id"]] = details
+            self._save()
+            self._render()
+            if details is None:
+                self._load(task)
+
         self._save()
         self._render()
-        self.message.emit(f"{name}: done, materials taken from your inventory" if dialog.subtract
-                          else f"{name}: removed")
+        self.undoable.emit(f"{name} done, materials used" if used else f"{name} done", undo)
 
     def _reorder(self):
         if len(self.tasks) < 2:
             self.message.emit("Add at least two goals to set their priority")
             return
         rows = []
-        for n, task in enumerate(self.tasks, 1):
+        for task in self.tasks:
+            days = (self.details.get(task["id"]) or {}).get("days") or {}
+            tag = ("Paused" if task.get("paused") else
+                   "Domain open" if any(self.weekday() in d for d in days.values()) else "")
             if task["kind"] == "note":  # (its first picture, if any)
                 pictures = task.get("pictures") or []
                 url, rarity, _ = picture_info(self.index, pictures[0]) if pictures else (None, 1, "")
-                rows.append((task["id"], f"📝  {self._task_name(task)}", url, rarity))
+                rows.append((task["id"], self._task_name(task), "Note", url, rarity,
+                             bool(pictures) and pictures[0].get("kind") == "character", tag))
                 continue
             info = self._info(task)
-            rows.append((task["id"], f"{info.name if info else '?'}", getattr(info, "icon", None), getattr(info, "rarity", 1)))
+            person = task["kind"] == "character"
+            rows.append((task["id"], info.name if info else "?", "Character" if person else "Weapon",
+                         getattr(info, "icon", None), getattr(info, "rarity", 1), person, tag))
         dialog = ReorderDialog(rows, self)
         if dialog.exec():
             by_id = {t["id"]: t for t in self.tasks}
@@ -1216,13 +1272,20 @@ class TodoPage(QWidget):
     # ----- drawing -----
     def showEvent(self, event):
         super().showEvent(event)
-        if getattr(self, "_render_pending", False):
+        if self._render_pending:
             self._render()
 
-    def _render(self):
+    def prepare(self):
+        """Draw it before it's opened. Returns whether there was anything to do."""
+        if not self._render_pending or self.index is None or any(t["kind"] != "note" and t["id"] not in self.details for t in self.tasks):
+            return False
+        self._render(unseen=True)
+        return True
+
+    def _render(self, unseen=False):
         # off screen it's only noted (drawn when the page is shown): while the goals loaded at startup it was
         # drawn three times over, unseen, for 2.6s
-        if not self.isVisible():
+        if not self.isVisible() and not unseen:
             self._render_pending = True
             return
         self._render_pending = False
@@ -1240,8 +1303,9 @@ class TodoPage(QWidget):
             self._covered, self._crafted = allocate(self.tasks, self.details,
                                                     self.store.get_setting(OWNED_KEY, {}) or {})
             if not self.tasks:
-                empty = QLabel("Nothing planned yet. Add a character or a weapon to see the materials they need.")
-                empty.setObjectName("EndGameMuted")
+                empty = label("Nothing planned yet. Add a character or a weapon to see the materials they need.", "LkTitle")
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setContentsMargins(20, 60, 20, 60)
                 empty.setWordWrap(True)
                 self.list_layout.addWidget(empty)
             else:  # the goals as cards, as many to a row as fit
@@ -1272,131 +1336,83 @@ class TodoPage(QWidget):
             self._render()
 
     def _card(self, n, task, weekday):
-        """A goal's card (like Genshin Center's planner): its name on a band of its rarity's colour, the picture
-        with the levels and talents beside it, then the materials it needs, counts on top."""
+        """A goal's card, a folder with its priority and name on the tab: who it's for (or the weapon), with what it's
+        levelling beside them and when its domain is open, then how much of it is ready and the materials it still needs."""
         if task["kind"] == "note":
             return self._note_card(n, task)
         info = self._info(task)
         detail = self.details.get(task["id"]) or {}
-        card = QFrame()
-        card.setObjectName("TodoCard")
-        card.setMinimumWidth(CARD_WIDTH)  # (a row's cards share its width)
-        v = QVBoxLayout(card)
-        v.setContentsMargins(0, 0, 0, 8)
-        v.setSpacing(6)
-        band = QFrame()
-        band.setObjectName("TodoBand")
-        top, bottom = RARITY_COLORS.get(getattr(info, "rarity", 4), RARITY_COLORS[4])
-        band.setStyleSheet(f"#TodoBand {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {top}, stop:1 {bottom}); /* fixed */ }}")
-        head = QHBoxLayout(band)
-        head.setContentsMargins(10, 6, 10, 6)
-        rank = QLabel(f"#{n}")
-        rank.setObjectName("TodoRank")
-        rank.setToolTip("Priority (Reorder to change it)")
-        name = QLabel(info.name if info else "Unknown")
-        name.setObjectName("TodoName")
-        name.setAlignment(Qt.AlignCenter)
-        head.addWidget(rank)
-        head.addWidget(name, 1)
-        head.addSpacing(rank.sizeHint().width())  # keeps the name centred
-        v.addWidget(band)
-
-        body = QHBoxLayout()
-        body.setContentsMargins(10, 0, 10, 0)
-        body.setSpacing(10)
-        pic = QLabel()
-        pic.setFixedSize(PORTRAIT, PORTRAIT)
-        if info is not None:
-            element = getattr(info, "element", None)
-
-            def with_element(element_pm, pic=pic, info=info):
-                gamedata.load_pixmap(info.icon, lambda pm: pic.setPixmap(_card2(pm, element_pm, info.rarity)))
-
-            if element:
-                gamedata.load_pixmap(gamedata.element_icon_url(element), with_element)
-            else:
-                with_element(None)
-        body.addStretch()  # (the picture and its goals centred in the card)
-        body.addWidget(pic, 0, Qt.AlignTop)
-        goals = QGridLayout()
-        goals.setHorizontalSpacing(8)
-        goals.setVerticalSpacing(2)
-        steps = detail.get("steps")
-        row = 0
-        goals.addWidget(_goal_heading("Levels"), row, 0, 1, 4)
-        row += 1
-        a, b = task["level"]
-        if steps:
-            row = _goal_row(goals, row, materials.step_label(steps, a), materials.step_label(steps, b), "")
-        if task["kind"] == "character":
-            cons = task.get("constellation") or 0
-            goals.addWidget(_goal_heading(f"Talents  ·  C{cons}" if cons else "Talents"), row, 0, 1, 4)
-            row += 1
-            # with C3 / C5, the boosted talent shows its levels with the +3 (highlighted)
-            added = talent_boosts(detail.get("boosts") or {}, cons)
-            for label, (x, y), plus in zip(("Attack", "Skill", "Burst"), task.get("talents") or [], added):
-                row = _goal_row(goals, row, str(x + plus), str(y + plus), label,
-                                boosted=f"+{plus} from your constellation" if plus else None)
-        goals.setRowStretch(row, 1)
-        body.addLayout(goals)
-        body.addStretch()
-        v.addLayout(body)
-
-        for (domain, kind), days in sorted((detail.get("days") or {}).items()):
-            today = weekday in days
-            label = QLabel(f"{_kind_name(kind)}  ·  {_short_domain(domain)}  ·  "
-                           + ("open today" if today else "/".join(SHORT_DAYS[d] for d in sorted(days) if d != 6)))
-            label.setObjectName("DomainOpen" if today else "EndGameMuted")
-            label.setAlignment(Qt.AlignCenter)
-            label.setToolTip(domain)
-            label.setWordWrap(True)
-            v.addWidget(label)
-        rule = QFrame()
-        rule.setObjectName("HalfDivider")
-        rule.setFixedHeight(1)
-        v.addWidget(rule)
-        mats = QVBoxLayout()
-        mats.setContentsMargins(10, 0, 10, 0)
-        if "costs" in detail:
-            total = materials.total(detail["costs"])
-            if any(total.values()):  # in rows by kind; what you have (by priority) is taken off, ✓ once covered
-                covered = getattr(self, "_covered", {}).get(task["id"], {})
-                crafted = getattr(self, "_crafted", {}).get(task["id"], {})
-                mats.addWidget(material_grid(total, task["kind"], covered, self._set_owned, crafted))
-        elif detail.get("error"):
-            mats.addWidget(_muted("Couldn't read this one's materials (no data yet for unreleased items)."))
-        else:
-            mats.addWidget(_muted("Working out the materials…"))
-        v.addLayout(mats)
-        v.addStretch()
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(10, 0, 10, 0)
-        buttons.setSpacing(6)
-        buttons.addStretch()
-        edit = QPushButton("Edit")
-        edit.setCursor(Qt.PointingHandCursor)
-        edit.clicked.connect(lambda _=False, t=task: self._edit_existing(t))
         paused = bool(task.get("paused"))
-        pause = QPushButton("Resume" if paused else "Pause")
-        pause.setCursor(Qt.PointingHandCursor)
-        pause.setToolTip("Count this goal's materials again" if paused else
-                         "Set this goal aside: its materials leave the totals until you resume it")
-        pause.clicked.connect(lambda _=False, t=task: self._toggle_pause(t))
-        done = QPushButton("Remove/Done")
-        done.setCursor(Qt.PointingHandCursor)
-        done.setToolTip("Take it off the list")
-        done.clicked.connect(lambda _=False, t=task: self._finish(t))
-        buttons.addWidget(edit)
-        buttons.addWidget(pause)
-        buttons.addWidget(done)
-        v.addLayout(buttons)
-        if paused:  # dimmed, and marked on its band
+        element = getattr(info, "element", None)
+        # (a weapon takes its stars' colour: gold, purple, blue)
+        kind = element or {5: "GEO", 4: "ELECTRO"}.get(getattr(info, "rarity", 4), "HYDRO")
+        card = FolderCard(n, (info.name if info else "Unknown") + (", paused" if paused else ""),
+                          look.panel(kind) if element else look.row(kind), info)
+        v = card.body
+        v.setSpacing(9)
+        top = QWidget()
+        top.setFixedHeight(ART_TOP)
+        t = look.vbox(top, 0, 0)
+        goals = QGridLayout()
+        goals.setHorizontalSpacing(12)
+        goals.setVerticalSpacing(3)
+        steps, row = detail.get("steps"), 0
+        a, b = task["level"]
+        if steps and b > a:
+            row = _goal_row(goals, row, "Level", materials.step_label(steps, a), materials.step_label(steps, b))
+        if task["kind"] == "character":
+            # with C3 / C5, the boosted talent shows its levels with the +3 (highlighted)
+            added = talent_boosts(detail.get("boosts") or {}, task.get("constellation") or 0)
+            for what, (x, y), plus in zip(("Attack", "Skill", "Burst"), task.get("talents") or [], added):
+                if y > x:
+                    row = _goal_row(goals, row, what, str(x + plus), str(y + plus),
+                                    boosted=f"+{plus} from your constellation" if plus else None)
+        if steps and not row:
+            goals.addWidget(label("Nothing left\nto level", "LkBannerText"), 0, 0)
+        goals.setColumnStretch(2, 1)
+        t.addLayout(goals)
+        t.addStretch()
+        days = sorted((detail.get("days") or {}).items())
+        if days:
+            opened = [domain for (domain, _kind), on in days if weekday in on]
+            (domain, _kind), on = days[0]
+            tag = label("Domain open today" if opened else "Opens " + ", ".join(SHORT_DAYS[d] for d in sorted(on) if d != 6),
+                        "LkTag")
+            tag.setToolTip("\n".join(opened) if opened else domain)
+            t.addWidget(tag, 0, Qt.AlignLeft)
+        v.addWidget(top)
+
+        if "costs" in detail:
+            total = {i: count for i, count in materials.total(detail["costs"]).items() if count}
+            if total:  # what you have (by priority) is taken off, ✓ once covered
+                covered = getattr(self, "_covered", {}).get(task["id"], {})
+                share = sum(min(1, covered.get(i, 0) / count) for i, count in total.items()) / len(total)
+                ready = look.hbox(spacing=10)
+                ready.addWidget(Meter(share, look.colour(kind)), 1)
+                # (rounded down: 100% only once there's nothing left to get)
+                ready.addWidget(label(f"{int(share * 100 + 1e-9)}% ready", "LkBannerText"))
+                v.addLayout(ready)
+                v.addWidget(goal_materials(total, task["kind"], covered, self._set_owned,
+                                           getattr(self, "_crafted", {}).get(task["id"], {})))
+        else:
+            words = label("Couldn't read this one's materials (no data yet for unreleased items)." if detail.get("error")
+                          else "Working out the materials…", "LkBannerText")
+            words.setWordWrap(True)
+            v.addWidget(words)
+        v.addStretch(1)
+        card.add_buttons([
+            ("Edit", lambda: self._edit_existing(task), "Change the levels it's going from and to"),
+            ("Resume" if paused else "Pause", lambda: self._toggle_pause(task),
+             "Count this goal's materials again" if paused else
+             "Set this goal aside: its materials leave the totals until you resume it"),
+            ("Done", lambda: self._finish(task),
+             "Take it off the list (and, if it's done, the materials it used out of your inventory)")])
+        if paused:
             from PySide6.QtWidgets import QGraphicsOpacityEffect
 
             fade = QGraphicsOpacityEffect(card)
             fade.setOpacity(PAUSED_OPACITY)
             card.setGraphicsEffect(fade)
-            rank.setText(f"#{n}  \u00b7  PAUSED")
         return card
 
     def _open_inventory(self):
@@ -1411,79 +1427,32 @@ class TodoPage(QWidget):
             task.pop("paused")
         self._save()
         self._render()
-        self.message.emit(f"{self._task_name(task)}: " + ("paused" if task.get("paused") else "resumed"))
+        self.done.emit(f"{self._task_name(task)} " + ("paused" if task.get("paused") else "resumed"))
 
     def _note_card(self, n, task):
-        """A note's card: its title on a band, its text, its pictures, Edit and Done (in the goals' priority order)."""
-        card = QFrame()
-        card.setObjectName("TodoCard")
-        card.setMinimumWidth(CARD_WIDTH)
-        v = QVBoxLayout(card)
-        v.setContentsMargins(0, 0, 0, 8)
-        v.setSpacing(8)
-        band = QFrame()
-        band.setObjectName("TodoBand")
-        band.setStyleSheet("#TodoBand { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3a4150, "
-                           "stop:1 #5a6478); /* fixed */ }")
-        head = QHBoxLayout(band)
-        head.setContentsMargins(10, 6, 10, 6)
-        rank = QLabel(f"#{n}")
-        rank.setObjectName("TodoRank")
-        rank.setToolTip("Priority (Reorder to change it)")
-        name = QLabel(f"📝  {self._task_name(task)}")
-        name.setObjectName("TodoName")
-        name.setAlignment(Qt.AlignCenter)
-        head.addWidget(rank)
-        head.addWidget(name, 1)
-        head.addSpacing(rank.sizeHint().width())
-        v.addWidget(band)
-        # the pictures (centred rows), a divider, then the text (centred)
+        """A note's card: its pictures, its text, Edit and Done (in the goals' priority order)."""
+        card = FolderCard(n, self._task_name(task), look.TILE)
         if task.get("pictures"):
-            pictures = QGridLayout()
-            pictures.setContentsMargins(12, 2, 12, 0)
-            pictures.setSpacing(6)
-            per_row = max(1, (CARD_WIDTH - 24 + 6) // (PORTRAIT + 6))
-            for i, picture in enumerate(task["pictures"]):
-                if i % per_row == 0:
-                    row = QHBoxLayout()
-                    row.setSpacing(6)
-                    row.addStretch()
-                    pictures.addLayout(row, i // per_row, 0)
-                row.addWidget(picture_tile(self.index, picture, PORTRAIT))  # (as big as a goal's picture)
-                if i % per_row == per_row - 1 or i == len(task["pictures"]) - 1:
-                    row.addStretch()
-            v.addLayout(pictures)
-        if task.get("pictures") and task.get("text"):
-            rule = QFrame()
-            rule.setObjectName("HalfDivider")
-            rule.setFixedHeight(1)
-            v.addWidget(rule)
+            holder = QWidget()
+            pictures = FlowLayout(holder, spacing=6)
+            for picture in task["pictures"]:
+                url, rarity, name = picture_info(self.index, picture)
+                tile = Picture(url, 48, 12, look.RARITY.get(rarity), whole=True)
+                tile.setToolTip(name)
+                pictures.addWidget(tile)
+            card.body.addWidget(holder)
         if task.get("text"):
-            text = QLabel(task["text"])
-            text.setObjectName("NoteText")
-            text.setWordWrap(True)
-            text.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-            text.setContentsMargins(12, 0, 12, 0)
-            v.addWidget(text)
-        v.addStretch()
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(10, 0, 10, 0)
-        buttons.setSpacing(6)
-        buttons.addStretch()
-        edit = QPushButton("Edit")
-        edit.setCursor(Qt.PointingHandCursor)
-        edit.clicked.connect(lambda _=False, t=task: self._edit_existing(t))
-        done = QPushButton("Remove/Done")
-        done.setCursor(Qt.PointingHandCursor)
-        done.setToolTip("Take it off the list (and, if it's done, take the materials it used from your inventory)")
-        done.clicked.connect(lambda _=False, t=task: self._finish(t))
-        buttons.addWidget(edit)
-        buttons.addWidget(done)
-        v.addLayout(buttons)
+            words = label(task["text"], "LkProse")
+            words.setTextFormat(Qt.PlainText)
+            words.setWordWrap(True)
+            card.body.addWidget(words)
+        card.body.addStretch(1)
+        card.add_buttons([("Edit", lambda: self._edit_existing(task), "Change the note"),
+                          ("Done", lambda: self._finish(task), "Take it off the list")])
         return card
 
     def _render_summary(self, weekday):
-        box, v = _panel("ALL MATERIALS")
+        """Everything the goals still need, added up; then the domains open today."""
         total = {}
         needed_domains = {}
         for task in self.tasks:
@@ -1495,75 +1464,177 @@ class TodoPage(QWidget):
             info = self._info(task)
             for key in detail.get("days") or {}:
                 needed_domains.setdefault(key[0], []).append(info.name if info else "?")
+        used = DeepFrame()
+        inside = QVBoxLayout(used)
+        sides = 10 if self.side.width() == SIDE_NARROW else 14  # (its pictures need the room)
+        inside.setContentsMargins(sides, 12, sides, 14)
+        inside.setSpacing(8)
+        self.summary.addWidget(used)
+        inside.addWidget(label("All materials", "LkCardTitle"))
+        note = label("Still needed. Click one to enter what you have." if total else
+                     "Add goals to see what they need altogether.")
+        note.setWordWrap(True)
+        inside.addWidget(note)
+        columns = 5 if self.side.width() == SIDE_NARROW else 6
         if total:
-            v.addWidget(_muted("Click a material to enter how many you have: the counts show what's still needed."))
             owned = self.store.get_setting(OWNED_KEY, {}) or {}
             crafted = {}
             for made in getattr(self, "_crafted", {}).values():
                 for item_id, n in made.items():
                     crafted[item_id] = crafted.get(item_id, 0) + n
-            v.addWidget(materials_flow(total, owned, self._set_owned, crafted=crafted))
-        else:
-            v.addWidget(_muted("Add goals to see what they need altogether."))
-        self.summary.addWidget(box)
+            needed = materials.sort_items([i for i, n in total.items() if n > 0])
+            some = columns * MATERIALS_SHOWN
+            tiles = []
+            for item_id in needed if self._show_all else needed[:some]:
+                made = crafted.get(item_id, 0)
+                tile = MaterialTile(item_id, total[item_id], owned.get(str(item_id), 0) + made, made)
+                tile.picked.connect(self._set_owned)
+                tiles.append(tile)
+            inside.addWidget(TileGrid(tiles, columns))
+            if len(needed) > some:
+                inside.addWidget(push_button("Show fewer" if self._show_all else f"Show all {len(needed)}", "LkTile",
+                                               self._toggle_all, ""))
 
-        box, v = _panel(f"TODAY'S DOMAINS  ·  {DAY_NAMES[weekday].upper()}")
+        self.summary.addSpacing(10)
+        self.summary.addWidget(label("Today's domains", "LkHeading"))
         try:
             opened = materials.open_domains(weekday) if self._domains_ready else []
         except Exception:
             opened = []
-        if not opened:
-            v.addWidget(_muted("Loading…" if self._domains_ready is False else "Couldn't load the domain schedule."))
-        if weekday == 6:
-            v.addWidget(_muted("Sunday: every domain is open."))
+        text = "Loading…" if self._domains_ready is False else "Couldn't load the domain schedule."
+        if opened:
+            text = "Sunday, every domain is open" if weekday == 6 else f"{DAY_NAMES[weekday]}, the ones your goals need first"
+        self.summary.addWidget(label(text))
         # the domains your goals need first
         opened.sort(key=lambda d: (d[0] not in needed_domains, d[1], d[0]))
         for domain, kind, item_ids in opened:
-            if weekday == 6 and domain not in needed_domains:
+            needed = domain in needed_domains
+            if weekday == 6 and not needed:
                 continue
-            row = QFrame()
-            row.setObjectName("DomainRow")
-            row.setProperty("needed", "true" if domain in needed_domains else "false")
-            h = QHBoxLayout(row)
-            h.setContentsMargins(6, 4, 8, 4)
-            h.setSpacing(6)
-            h.addWidget(_icon(item_ids[0], 36))  # its best material
-            text = QVBoxLayout()
-            text.setSpacing(1)
-            title = QLabel(_family(item_ids))  # the materials it drops: "Diligence", "Guyun"
-            title.setStyleSheet("font-weight: 700;")
-            title.setWordWrap(True)  # (a long name wraps instead of widening the panel)
-            title.setToolTip("\n".join(materials.name(i) for i in reversed(item_ids)))
-            text.addWidget(title)
-            what = f"{_kind_name(kind)}  ·  {_short_domain(domain)}"
-            if domain in needed_domains:
-                what += "  ·  for " + ", ".join(sorted(set(needed_domains[domain])))
-            line = _muted(what)
-            line.setToolTip(domain)
-            text.addWidget(line)
-            h.addLayout(text, 1)
-            v.addWidget(row)
-        self.summary.addWidget(box)
+            box = DeepFrame()
+            h = look.hbox(box, (9, 9, 12, 9), 11)
+            best = item_ids[0]  # its best material
+            rank = (materials.items().get(best) or {}).get("rank", 1)
+            h.addWidget(Picture(materials.icon_url(best), 36, 9, look.RARITY.get(rank), whole=True))
+            names = look.vbox(spacing=1)
+            names.addWidget(Elided(_family(item_ids), "LkStrong"))  # the materials it drops: "Philosophies of Diligence"
+            names.addWidget(Elided("For " + ", ".join(sorted(set(needed_domains[domain]))) if needed else _kind_name(kind)))
+            h.addLayout(names, 1)
+            box.setToolTip(f"{_short_domain(domain)}\n" + "\n".join(materials.name(i) for i in reversed(item_ids)))
+            self.summary.addWidget(box)
         self.summary.addStretch()
 
-
-def _goal_heading(text):
-    label = QLabel(text)
-    label.setObjectName("GoalHeading")
-    return label
+    def _toggle_all(self):
+        self._show_all = not self._show_all
+        self._render()
 
 
-def _goal_row(grid, row, start, end, what, boosted=None):
-    """"1  →  90" (and what it is: Attack, Skill, Burst) in the card's goals; returns the next row. boosted: why
-    the numbers include a constellation's levels (they're highlighted)."""
-    for col, text, name in ((0, start, "GoalValue"), (1, "\u2192", "GoalArrow"), (2, end, "GoalValue"), (3, what, "GoalWhat")):
-        label = QLabel(text)
-        label.setObjectName(name)
-        if boosted and name == "GoalValue":
-            label.setProperty("boosted", "true")
-            label.setToolTip(boosted)
-        grid.addWidget(label, row, col)
-    grid.setColumnStretch(3, 1)
+class FolderCard(Raised, QWidget):
+    """A goal's card: its number and name on a file tab, joined to the folder under it. With the character or weapon it's
+    for, the folder has their picture in it, a character's head over its top edge."""
+
+    TAB = 34
+    KEPT = 40
+    _kept = {}  # (whose, its size, colours and words) -> the folder drawn: the page is rebuilt with every change
+
+    def __init__(self, number, name, color, info=None):
+        super().__init__()
+        self.setMinimumWidth(CARD_WIDTH)  # (a row's cards share its width)
+        self._number, self._name, self._color, self._info = str(number), name, color, info
+        self._scene = self._weapon = self._drawn = None
+        if getattr(info, "element", None):
+            self._scene = Scene(self._redraw)
+            self._scene.show_character(info)
+        elif info is not None:
+            gamedata.load_pixmap(info.icon, self._weapon_loaded)
+        self.setAccessibleName(f"{number}, {name}")
+        self.body = look.vbox(self, (13, self.TAB + 14, 13, 12), 11)
+
+    def _weapon_loaded(self, pm):
+        self._weapon = pm
+        self._redraw()
+
+    def _redraw(self):
+        self._drawn = None
+        self.update()
+
+    def shadow_area(self):
+        return QRectF(0, self.TAB, self.width(), self.height() - self.TAB)
+
+    def add_buttons(self, buttons):
+        """[(text, what it does, tooltip)], along the bottom."""
+        row = look.hbox(spacing=6)
+        for text, action, tip in buttons:
+            row.addWidget(push_button(text, "LkQuiet", action, tip))
+        row.addStretch()
+        self.body.addLayout(row)
+
+    def paintEvent(self, _event):
+        ratio = self.devicePixelRatioF()
+        w, h = look.extent(self)
+        key = (getattr(self._info, "id", None), w, h, ratio, self._color, look.DARK, self._number, self._name)
+        drawn = self._drawn[1] if self._drawn is not None and self._drawn[0] == key else self._kept.get(key)
+        if drawn is None:
+            drawn = look.canvas(w, h, ratio)
+            p = QPainter(drawn)
+            self._draw(p, ratio)
+            p.end()
+            if all(self._scene.loaded()) if self._scene else self._weapon is not None or self._info is None:
+                while len(self._kept) >= self.KEPT:
+                    self._kept.pop(next(iter(self._kept)))
+                self._kept[key] = drawn
+        self._drawn = key, drawn
+        p = QPainter(self)
+        look.paste(p, drawn)
+        p.end()
+
+    def _draw(self, p, ratio):
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        high = whole(self.TAB, ratio)
+        p.setFont(look.font(13, bold=True))
+        metrics = p.fontMetrics()
+        left = 14 + metrics.horizontalAdvance(self._number) + 11
+        name = metrics.elidedText(self._name, Qt.ElideRight, int(self.width() - left - 40))
+        wide = left + metrics.horizontalAdvance(name) + 24
+        tab = QRectF(0.5, 0.5, wide, high)
+        whole_card = look.whole_of(p)
+        body = QRectF(0.5, high, whole_card.width() - 1, whole_card.height() - high - 0.5)
+        p.save()
+        if self._scene is not None:  # (its outline reaches a little above the folder, and would show through the art there)
+            inside = QPainterPath()
+            inside.addRect(tab.adjusted(-1, -1, 1, 0))
+            inside.addRect(QRectF(0, high, whole_card.width(), whole_card.height() - high))
+            p.setClipPath(inside)
+        draw_folder(p, tab, body, 12, QColor(self._color).name())
+        p.restore()
+        clear_of_tab = QPainterPath()
+        clear_of_tab.addRect(whole_card)
+        p.save()
+        p.setClipPath(clear_of_tab.subtracted(rounded(tab.adjusted(-1, -1, 1, 0), 12, 12)))  # (beside the name, not over it)
+        if self._scene is not None:
+            tall = body.height()
+            end = min(1, (ART_TOP + 26) / tall)  # down to the materials (all the way, on a card that's still short)
+            self._scene.paint(p, body, (0, 12, 12, 12), ART / tall, 0.74, 0.13,
+                              ((0, 255), (0.32, 235), (0.55, 80), (0.8, 0)), ((0, 255), (0.36, 225), (0.56, 0), (1, 0)), ratio,
+                              ((0, 0), (end * 0.55, 0), (end, 245), (1, 255)))
+        elif self._weapon is not None:
+            look.put(p, QRectF(self.width() - 150, high - 14, 142, 142), self._weapon)
+        p.restore()
+        p.setPen(QColor(look.SOFT))
+        p.drawText(QRectF(14, 0, left, high + 2), Qt.AlignVCenter, self._number)
+        p.setPen(QColor(look.TEXT))
+        p.drawText(QRectF(left, 0, wide - left, high + 2), Qt.AlignVCenter, name)
+
+
+def _goal_row(grid, row, what, start, end, boosted=None):
+    """"Attack   1 → 10" in the card's goals; returns the next row. boosted: why the numbers include a
+    constellation's levels (they're highlighted)."""
+    grid.addWidget(label(what, "LkBannerText"), row, 0)
+    levels = label(f"{start} → {end}", "LkBoosted" if boosted else "LkStrong")
+    if boosted:
+        levels.setToolTip(boosted)
+    grid.addWidget(levels, row, 1)
     return row + 1
 
 
@@ -1589,14 +1660,15 @@ class CardGrid(QWidget):
         self.cards = cards
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setSpacing(8)
+        self.grid.setHorizontalSpacing(16)
+        self.grid.setVerticalSpacing(18)
         self.grid.setAlignment(Qt.AlignTop)
         self.grid.setSizeConstraint(QLayout.SetNoConstraint)
         self.columns = 0
         self._arrange(self._columns_for(width))
 
     def _columns_for(self, width):
-        spacing = self.grid.spacing()
+        spacing = self.grid.horizontalSpacing()
         return max(1, (width + spacing) // (CARD_WIDTH + spacing))
 
     def minimumSizeHint(self):
@@ -1620,44 +1692,3 @@ class CardGrid(QWidget):
             self.grid.addWidget(card, n // columns, n % columns)
         for c in range(len(self.cards) + 1):  # the cards fill the row between them
             self.grid.setColumnStretch(c, 1 if c < columns else 0)
-
-
-def _card2(pm, element_pm, rarity):
-    card = card_pixmap(pm, element_pm, rarity, PORTRAIT)
-    card.setDevicePixelRatio(2)
-    return card
-
-
-def _icon(item_id, size):
-    pic = QLabel()
-    pic.setFixedSize(size, size)
-    pic.setToolTip(materials.name(item_id))
-    rank = (materials.items().get(item_id) or {}).get("rank", 1)
-    url = materials.icon_url(item_id)
-    if url:
-        gamedata.load_pixmap(url, lambda pm: pic.setPixmap(_scaled(card_pixmap(pm, None, rank, size))))
-    return pic
-
-
-def _scaled(pm):
-    pm.setDevicePixelRatio(2)
-    return pm
-
-
-def _muted(text):
-    label = QLabel(text)
-    label.setObjectName("EndGameMuted")
-    label.setWordWrap(True)
-    return label
-
-
-def _panel(title):
-    box = QFrame()
-    box.setObjectName("TodoCard")
-    v = QVBoxLayout(box)
-    v.setContentsMargins(10, 8, 10, 10)
-    v.setSpacing(6)
-    head = QLabel(title)
-    head.setObjectName("FieldLabel")
-    v.addWidget(head)
-    return box, v

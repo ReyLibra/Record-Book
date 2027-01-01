@@ -1,5 +1,55 @@
 # Changelog
 
+## 2.0
+
+### A new look
+- Every page is redesigned, in dark and light: raised cards, larger art, and one left panel sorted into **My Records** and **Game Data**.
+- **Moving background**: the lines of a map sway behind the pages and slowly change shape. Switch it off in Settings.
+- **App scaling**: everything fits itself to smaller screens, or pick a size from 80% to 130% in Settings. Edges and pictures stay sharp at every size.
+- **Smooth scrolling** everywhere.
+- A new app icon in the theme's colour. The desktop and Start menu shortcuts follow the theme too.
+
+### What's New page
+- The characters, weapons, artifact sets and team buffs the current game version added, plus unreleased ones when they're switched on in Settings.
+- Every talent a new build changes, shown before and after, word by word.
+- Liyue's **Enlightenment** buffs and what they give the team.
+
+### Updates
+- Record Book looks for a newer version when it opens, and **Settings > Updates** downloads and installs it. Your records are backed up first.
+- This works from 2.0 on: to get 2.0 itself, replace the .exe file as before.
+
+### Getting around
+- **Back and forward** arrows in the top bar (or Alt + Left / Right, or the mouse's side buttons). Right-click them for the list of places.
+- One search for characters, weapons and artifacts in the top bar (Ctrl+F).
+- **Undo** (Ctrl+Z) after deleting a run, a character, a goal or a tier list.
+- Everything can be used with the keyboard.
+
+### Tier List Maker
+- **14 types of lists**: tier list, pyramid, grid, top 9, ranked list, head to head, bracket, Mount Rushmore, keep/trade/cut, blind ranking, alignment chart, quadrant chart, snake draft and face-off.
+- Duplicate a picture with Ctrl + drag or a right-click.
+- Copy a list to the clipboard or save it as a PNG.
+
+### Characters page
+- A page of its own for every character, with tabs for their profile, skills, constellations and your build.
+- Filter by **region** and by **team mechanic** (Moonsign, Stellar, Hexerei, Enlightened).
+- Switch a kit between its normal and its changed version, with the differences marked.
+
+### Buff/Shred List
+- Pick which constellations to compare, for 5-stars and 4-stars, and see what each one adds.
+- Sort the list, and filter it by who gets the buff and by team restrictions.
+- A side panel shows every line a buff comes from and what else the character gives.
+- Corrected buffs, Diona's among them.
+- Typing in the search no longer lags.
+
+### Home
+- The To Do card fills its space and shows one more goal where it fits.
+
+### Fixes
+- The "Failed to remove temporary directory" message after changing the theme is gone.
+- Sites are no longer turned away because of an old certificate Windows kept.
+- Filtering weapons, artifacts or characters no longer causes an error.
+- **Faster startup**, and the .exe is a little over half the size (30 MB instead of 52 MB).
+
 ## 1.2.1
 
 ### Constellations raise talent levels

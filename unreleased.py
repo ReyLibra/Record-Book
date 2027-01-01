@@ -11,10 +11,12 @@ import re
 import threading
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import lru_cache
 from types import SimpleNamespace as NS
 
+import net
 import gamedata  # (only imported from gamedata's own functions, once it has loaded)
 
 BASE = "https://api.lunaris.moe/data/"
@@ -38,13 +40,18 @@ _SLOTS = {"flower": "EQUIP_BRACER", "plume": "EQUIP_NECKLACE", "sands": "EQUIP_S
 
 @lru_cache(maxsize=None)
 def _get(path):
-    req = urllib.request.Request(BASE + path, headers=_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.load(resp)
+    return json.loads(net.get(BASE + path, _HEADERS))
 
 
 def _version():
     return _get("version.json")["version"]
+
+
+def read_lists():
+    """Have the lists at hand, read side by side."""
+    version = _version()
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(_get, [f"{version}/{kind}list.json" for kind in ("char", "weapon", "artifact")]))
 
 
 # ----- rough English for text the data only has in another language -----

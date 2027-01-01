@@ -11,7 +11,8 @@ import re
 import threading
 import time
 import urllib.parse
-import urllib.request
+
+import net
 
 API = "https://genshin-impact.fandom.com/api.php"
 _HEADERS = {"User-Agent": "RecordBook/1.0 (personal Genshin tracker)"}
@@ -70,8 +71,7 @@ def _members(category):
                           "cmlimit": "500", "cmtype": "page", "format": "json"}
     while True:
         url = f"{API}?{urllib.parse.urlencode(params)}"
-        with urllib.request.urlopen(urllib.request.Request(url, headers=_HEADERS), timeout=20) as resp:
-            data = json.load(resp)
+        data = json.loads(net.get(url, _HEADERS))
         titles += [m["title"] for m in data.get("query", {}).get("categorymembers", [])]
         more = data.get("continue", {}).get("cmcontinue")
         if not more:

@@ -7,16 +7,36 @@ the entries mention ("Blood Blossom"), with their explanation and where they com
 """
 
 import re
+from functools import lru_cache
 
 import gamedata
 
+_prepared = lru_cache(maxsize=8192)(re.compile)
+
+
+def _search(pattern, text):
+    """re.search, for patterns with a kit's own names in them: re only keeps the last few hundred it has prepared."""
+    return _prepared(pattern).search(text)
+
+
 # bump when the scanner changes, so saved results are read again from the kits
-VERSION = 29
+VERSION = 30
 # {character: [(source, how its line starts)]}: buffs only the character gets, though the kit text reads like a
 # team buff (Razor's C1 is his own DMG; Linnea's C6 doubles her own Field Catalog use)
 SELF_ONLY = {
     "Razor": [("C1", "Picking up an Elemental Orb")],
     "Linnea": [("C6", "When consuming Field Catalog")],
+    "Zibai": [("A4", "Hydro party members increase her")],
+    "Dehya": [("C2", "Additionally, when a Fiery Sanctum")],  # the field's own attack
+    "Lauma": [("C1", "Additionally, the Stamina cost for Lauma's")],
+    "Anastasya": [("C6", "Additionally, Stellar Glimmer Reaction DMG dealt by Anastasya")],
+}
+# {character: [(source, how its line starts, who gets it)]}, where the sentence alone reads differently
+WHO_GETS = {
+    "Aloy": [("A1", "When Aloy receives", "others")],  # (she has a bigger one of her own)
+    "Danica": [("C2", "Characters with this effect", "team")],  # everyone has stacks of it
+    "Illuga": [("A1", "Party members affected by", "others")],  # the effect only goes to the other members
+    "Pingmo": [("E(10)", "Cleansing:", "team"), ("C3", "E(13)", "team")],  # on the field, and Skills & Bursts off it
 }
 from buffs_data import ASCENDANT, HEXEREI, TYPES
 
@@ -38,9 +58,9 @@ REACTIONS = (
     "superconduct", "overloaded", "burning", "hyperbloom", "burgeon", "crystallize", "bountiful core", "reaction",
 )
 # words that say the effect reaches someone other than the character
-OTHERS = ("excluding", "not including", "other party members", "other nearby", "other characters", "apart from", "other than")
+OTHERS = ("excluding", "not including", "(except ", "other party members", "other nearby", "other characters", "apart from", "other than")
 TEAM = ("all party members", "nearby party members", "party members", "party member", "party characters", "your party",
-        "all characters", "allies", "hexerei characters")
+        "all characters", "all nearby characters", "allies", "hexerei characters")
 # the on-field character, named outright
 ACTIVE_NAMED = ("active character", "active party member")
 # characters picked out by where they are or what they have: usually the one on the field
@@ -59,7 +79,8 @@ SKIP_KEYS = ("healing", "regeneration", "shield", "cd", "duration", "energy", "s
 
 def _sentences(text):
     text = gamedata.clean(text or "")
-    parts = re.split(r"(?<=[.!?])\s+|\n+|\s*·\s*", text)
+    # (not after a "!" in a talent's name: "Behold, Itto the Evil! ends, all nearby party members gain…")
+    parts = re.split(r"(?<=[.!?])\s+(?![a-z])|\n+|\s*·\s*", text)
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -73,7 +94,7 @@ def _has(s, words):
 
 
 def _elements(s):
-    found = [tag for word, tag in ELEMENT_WORDS.items() if re.search(rf"\b{word}\b", s)]
+    found = [tag for word, tag in ELEMENT_WORDS.items() if _search(rf"\b{word}\b", s)]
     if "elemental res" in s or "corresponding element" in s or "all elemental" in s or "absorbed" in s:
         found.append("any")
     return found
@@ -85,13 +106,14 @@ _REACTION_DMG = re.compile(r"(reactions?|lunar[\w-]*|stellar[\w-]*|" + "|".join(
 _STAT = r"(atk|elemental mastery|def|max hp)"
 _UTILITY = re.compile(r"(?<!swimming )(?<!climbing )(?<!sprinting )(?<!gliding )"
                       r"(stamina consumption|stamina cost|\bcd\b|cooldown)[^.]{0,80}(decreas|reduc)"
-                      r"|(decreas|reduc)\w* [^.]{0,30}(stamina|\bcd\b|cooldown)|infused with|\binfusion\b")
+                      r"|(decreas|reduc)\w* [^.]{0,30}(stamina|\bcd\b|cooldown)"
+                      r"|decrease all nearby party members' [^.]{0,80}\bcd\b|infused with|\binfusion\b")
 _BUFF_VERBS = ("increas", "gain", "grant", "bonus", "elevat", "boost", "% more", "additional")
 
 
 _OWN_DMG = re.compile(r"\bdmg (?:dealt )?(?:by|of) (?:the |that |this |its )?(?!(?:all |nearby |your |other |any |each |the active|"
                       r"party|characters?\b|allies|hexerei|active|opponents?|the opponent|these|those|them|"
-                      r"bountiful|dendro core|(?:\w+[ -]){0,2}(?:reaction|vaporize|melt|swirl|bloom|lunar|stellar)))[a-z]")
+                      r"an amount|bountiful|dendro core|(?:\w+[ -]){0,2}(?:reaction|vaporize|melt|swirl|bloom|lunar|stellar)))[a-z]")
 
 
 def _types(s, table_values=False, enemy_context=False):
@@ -99,6 +121,8 @@ def _types(s, table_values=False, enemy_context=False):
     table_values: Skill/Burst text, whose numbers are in the talent table rather than the sentence.
     enemy_context: an earlier line said these effects apply to opponents (Nahida's C2 list)."""
     s = s.replace("dmg absorption", "absorption")  # a shield's strength, not a DMG buff
+    if "can score crit hits" in s:  # (reactions that otherwise can't: Nahida, Lauma, Mizuki)
+        return ["crit"]
     types = []
     pct = "%" in s or table_values
     shrink = _has(s, ("decreas", "reduc", "lower"))
@@ -122,14 +146,15 @@ def _types(s, table_values=False, enemy_context=False):
         types.append(_PLUS_TYPES[next(k for k in _PLUS_TYPES if stat.startswith(k))])
     # "<stat> of <who> will be increased by …" (Nahida's A1), "… ATK will additionally be increased"
     for stat, kind in (("elemental mastery", "em"), ("atk", "atk"), ("def", "def"), ("max hp", "hp")):
-        if re.search(rf"(?<!of )(?<!on )\b{stat}\b(?! spd)(?: of [^.;]{{0,70}}?)? (?:will |is |are )?(?:additionally |further |also )?"
+        if _search(rf"(?<!of )(?<!on )\b{stat}\b(?! spd)(?: of [^.;]{{0,70}}?)? (?:will |is |are )?(?:additionally |further |also )?"
                      rf"(?:be )?(?:increased|increases|raised)\b", s):
             types.append(kind)
     # flat DMG added from someone's stat ("DMG is increased by 70% of X's ATK", "based on 5% of Layla's Max HP")
     if (re.search(r"dmg[^.]*increase[sd]?[^.%]*(by|equal to) [\d./%]+ of\b", s)
-            or re.search(rf"(dmg|effect)[^.]{{0,60}}increase[sd]? based on [\w'%. ]{{0,30}}{_STAT}", s)
-            or re.search(rf"deal [\d.]+% of [\w' ]{{0,25}}{_STAT} as (increased|additional)", s)
+            or _search(rf"(dmg|effect)[^.]{{0,60}}increase[sd]? based on [\w'%. ]{{0,30}}{_STAT}", s)
+            or _search(rf"deal [\d.]+% of [\w' ]{{0,25}}{_STAT} as (increased|additional)", s)
             or re.search(r"increase in dmg is (?:equal to|based on)", s)
+            or re.search(r"increasing (?:that|the|their) dmg by an amount equal to [\d.]+% of", s)
             or re.search(r"increase[sd]? the dmg[^.]{0,60}by [\d./%]+ of\b", s)
             or re.search(r"(bonus|additional) dmg[^.]{0,30}based on", s)
             # a flat number rather than a %: "will increase the Stellar Swirl reaction DMG … by 260, as well as
@@ -192,7 +217,7 @@ _TRIGGER_CLAUSE = re.compile(
 )
 # a party getting something in the same sentence ("…while nearby party members' ATK is increased by 8%")
 _PARTY_GETS = re.compile(r"(party members?|allies|characters?)('s?)? [^.,]{0,40}(is increased|are increased|increase|gain|receive)"
-                         r"|which \w+ [^.]{0,60}(active character|party member|allies)"
+                         r"|which \w+ [^.]{0,100}(active character|party member|allies)"
                          r"|grants? (all |nearby |other |your )*(party members?|allies|characters)")
 
 
@@ -202,14 +227,14 @@ def _self_buff(s, names):
     attacks = r"(normal\b|charged\b|plunging\b|elemental skill|elemental burst|crit|dmg\b)"
     stats = r"(atk|elemental mastery|def|max hp|crit)\b"
     # "her Normal and Plunging Attacks", "her Elemental Mastery", "that attack", "its DMG"
-    if re.search(rf"\b(his|her) (\w+ ){{0,2}}({attacks}|{stats})|\b(that|this) attack\b|\bits dmg\b", s):
+    if _search(rf"\b(his|her) (\w+ ){{0,2}}({attacks}|{stats})|\b(that|this) attack\b|\bits dmg\b", s):
         return True
     return any(
-        re.search(rf"\b{re.escape(n)}'s (\w+ ){{0,2}}{attacks}", s)  # "Kachina's Geo DMG Bonus", "Eula's Physical DMG"
-        or re.search(rf"(?<!of )(?<!on ){re.escape(n)}'s {stats}[^.,]{{0,15}}(increase|is increased)", s)
-        or re.search(rf"(?<!of )(?<!on ){re.escape(n)}'s atk\b", s)
-        or re.search(rf"increas\w* {re.escape(n)}'s", s)  # "increase Furina's Max HP"
-        for n in names
+        _search(rf"\b{re.escape(n)}'s (\w+ ){{0,2}}{attacks}", s)  # "Kachina's Geo DMG Bonus", "Eula's Physical DMG"
+        or _search(rf"(?<!of )(?<!on ){re.escape(n)}'s {stats}[^.,]{{0,15}}(increase|is increased)", s)
+        or _search(rf"(?<!of )(?<!on ){re.escape(n)}'s atk\b", s)
+        or _search(rf"increas\w* {re.escape(n)}'s", s)  # "increase Furina's Max HP"
+        for n in names if n in s
     )
 
 
@@ -219,10 +244,10 @@ def _self_subject(s, names):
     if re.search(r"\bwill (also )?join in\b", s):
         return True
     # "party members can accumulate Will to Win for Lohen" feeds the character's own attack
-    if any(re.search(rf"\b(accumulate|gather|generate|collect)\w* [^.]{{0,40}}\bfor {re.escape(n)}\b", s) for n in names):
+    if any(_search(rf"\b(accumulate|gather|generate|collect)\w* [^.]{{0,40}}\bfor {re.escape(n)}\b", s) for n in names if n in s):
         return True
-    return bool(re.search(rf"\b(she|he) {gains}", s)) or any(
-        re.search(rf"\b{re.escape(n)} {gains}", s) or re.search(rf"\bgrants? {re.escape(n)}\b", s) for n in names
+    return bool(_search(rf"\b(she|he) {gains}", s)) or any(
+        _search(rf"\b{re.escape(n)} {gains}", s) or _search(rf"\bgrants? {re.escape(n)}\b", s) for n in names if n in s
     )
 
 
@@ -237,14 +262,15 @@ def _who(s, names, types, term_who=None):
         term_who = None  # it's the character's own attacks, whatever effect it mentions
     if _self_subject(s, names) and not _has(s, OTHERS) and not _PARTY_GETS.search(_TRIGGER_CLAUSE.sub("", s)):
         return None
+    # "Fischl and other nearby active party members", "Venti and his own active party members"
+    if any(_search(rf"\b{re.escape(n)}('s)? and ((the|your|his|her|other|own|nearby|current|currently) )*active", s) for n in names if n in s):
+        return "self_active"
     if _has(s, OTHERS):
         return "others"
     # handed to the party, but it only works for whoever is on the field ("grants all nearby party members
     # the Hunter's Precision effect, which increases their ATK when they are on the field")
     if re.search(r"\b(when|while) (they are |they're |the character is )?on[- ]?(the )?field\b", s) and _has(s, TEAM):
         return "active"
-    if any(re.search(rf"\b{re.escape(n)}('s)? and (your )?(own )?(current )?active", s) for n in names):
-        return "self_active"
     # whichever the sentence names first, past an opening "When …," clause: "The Elemental Mastery of the
     # active character … increased by 25% of the Elemental Mastery of the party member with …" is Active
     # ("your active party member" is Active, though it contains "party member")
@@ -271,8 +297,11 @@ def _condition(paragraph_before, s):
         return ASCENDANT
     if "nascent gleam" in text:
         return "Moonsign: Nascent Gleam"
-    if "hexerei" in text:
+    if "hexerei" in text or "witch's eve rite" in text:
         return HEXEREI
+    m = re.match(r"\s*((?:grand )?accord):", s, re.I)  # Liyue's Enlightenment
+    if m:
+        return m.group(1).title() + (", for Enlightened characters" if "enlightened" in s.lower() else "")
     m = re.search(r"radiance: (stellar[- ]\w+|stellar glimmer)", text)
     if m:
         return "Radiance: " + m.group(1).title()
@@ -394,11 +423,13 @@ def _own_skill_dmg(s, own_names, strict=False):
     """The sentence boosts one of the character's own skills. strict: only the unmistakable "DMG dealt by
     <skill>" form, which holds even when party members feed it (Lohen's Will to Win)."""
     for o in own_names:
+        if o not in s:  # (nearly always)
+            continue
         o = re.escape(o)
-        if re.search(rf"dmg (dealt )?(by|of) (the |that )?{o}", s):
+        if _search(rf"dmg (dealt )?(by|of) (the |that )?{o}", s):
             return True
-        if not strict and (re.search(rf"{o}('s?|'|:)?(,? [\w-]+){{0,6}} dmg (is |are )?(increased|by)", s)
-                           or re.search(rf"increas\w* (the )?{o}('s?|')? dmg", s)):
+        if not strict and (_search(rf"{o}('s?|'|:)?(,? [\w-]+){{0,6}} dmg (is |are )?(increased|by)", s)
+                           or _search(rf"increas\w* (the )?{o}('s?|')? dmg", s)):
             return True
     return False
 
@@ -407,6 +438,23 @@ def _own_skill_dmg(s, own_names, strict=False):
 # (not "consume this state" or "charge a shot": those aren't uses of a buff)
 _SPENT = re.compile(r"\b(stacks?|usages?|\d+ times|number of times|times? remaining)\b|\b\d+ charges\b|\bexpend\w* \d+"
                     r"|removed(?:[^.]|\.\d){0,40}after (dealing|being|triggering|it)", re.I)  # "removed 0.05s after"
+
+
+_BOTH = re.compile(r",? (?:and|while) (?=[A-Z]?[a-z])")
+
+
+def _two_buffs(sentence, names, table_values, term_who):
+    """A sentence that weakens opponents and raises the party's stats too, as its two halves ("The Cryo RES of nearby
+    opponents is decreased by 15%, and the Elemental Mastery of the current active character is increased by 200"), or None."""
+    for m in _BOTH.finditer(sentence):
+        halves = sentence[:m.start()], sentence[m.end():]
+        if not all(re.search(r"\d", h) for h in halves):
+            continue
+        kinds = [_types(_norm(h), table_values) for h in halves]
+        foes = [bool(set(k) & {"res", "defshred", "taken"}) for k in kinds]
+        if all(kinds) and foes[0] != foes[1] and _who(_norm(halves[foes[0]]), names, kinds[foes[0]], term_who):
+            return [halves[0].rstrip(".") + ".", halves[1][:1].upper() + halves[1][1:]]
+    return None
 
 
 def _scan_text(source, text, names, values="", term_info=None, own_names=(), spent_terms=()):
@@ -439,6 +487,13 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
                 i = after
                 continue
         i += 1
+        if "can score CRIT Hits" in sentence and i < len(sentences) and "are fixed at" in sentences[i]:
+            sentence = f"{sentence} {sentences[i]}"  # (Nahida's C2 says how often and how hard in the next one)
+            i += 1
+        two = _two_buffs(sentence, names, bool(values), term_who)
+        if two:
+            sentences[i - 1:i] = two
+            sentence = two[0]
         s = _norm(sentence)
         if _LEVEL_UP.search(sentence) or s.startswith("maximum upgrade level"):
             continue  # talent level-ups get their own level-13 entry (scan_character)
@@ -493,7 +548,7 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
         term = _mentioned(s, term_info)
         if (term and not who and not own and not own_skill and re.search(r"\d", s) and not _NOT_STRENGTH.search(s)
                 and re.search(r"\badditional\b|\bfurther\b|increas|enhanc|\bgains?\b", s)
-                and not re.search(rf"{re.escape(term)}('s?|’s?)? (\w+ )?dmg|dmg (dealt )?(by|of) (the |that )?{re.escape(term)}", s)):
+                and not _search(rf"{re.escape(term)}('s?|’s?)? (\w+ )?dmg|dmg (dealt )?(by|of) (the |that )?{re.escape(term)}", s)):
             who = term_info[term][0]
             types = types or list(term_info[term][1])
         # no one named, but the lines before were about the party / the on-field character / opponents
@@ -511,6 +566,7 @@ def _scan_text(source, text, names, values="", term_info=None, own_names=(), spe
                 entries.append((source, tags, handed, f"{before_sentence} {sentence}", _condition(paragraph, before_sentence), ""))
         if types and own and not who:
             own_before = (sentence, types)
+            moved_on = True
         # a follow-up about the people the line before buffed ("If said character is in the Nightsoul's Blessing
         # state, they will deal an additional 9% DMG"): part of that entry
         if (types and not who and not own and entries and entries[-1][0] == source and entries[-1][2] != "enemy"
@@ -682,8 +738,10 @@ def scan_character(char_id, name):
         # not ones only mentioned as the trigger ("defeating an enemy affected by a Blood Blossom")
         given = _norm(" ".join(e[3] for e in found if e[2] != "enemy"))
         for term in all_terms:
+            if term.lower() not in given:
+                continue
             t = re.escape(term.lower())
-            if re.search(rf"(gains?|grants?|granting|bestow\w*|confers?|apply|applies)\b[^.]{{0,60}}\b{t}"
+            if _search(rf"(gains?|grants?|granting|bestow\w*|confers?|apply|applies)\b[^.]{{0,60}}\b{t}"
                          rf"|(under|with|affected by|by) (the )?(effects? of (the )?)?{t}", given):
                 term_info.setdefault(term.lower(), info)
     # named effects used up in limited uses (their own section or explanation counts them out)
@@ -703,7 +761,7 @@ def scan_character(char_id, name):
             # "transforms the surrounding terrain into Lunar Domain"): read that effect's description
             plain = gamedata.clean(raw).lower()
             for term, (explanation, _where) in all_terms.items():
-                if term.lower() != sname.lower() and re.search(rf"(?<![\w-]){re.escape(term.lower())}(?![\w-])", plain):
+                if term.lower() != sname.lower() and term.lower() in plain and _search(rf"(?<![\w-]){re.escape(term.lower())}(?![\w-])", plain):
                     found = [(e[0], e[1], e[2], f"{term}: {e[3]}", *e[4:])
                              for e in _scan_text(source, explanation, names, values, term_info, own_names, spent_terms)]
                     if found:
@@ -740,8 +798,8 @@ def scan_character(char_id, name):
                         f"\n{sname}: {x}" for x in amounts if _state(x) in (None, _state(e[3].split("\n", 1)[-1]))),
                         *e[4:]) for e in found]
                 break
-        own_bonus = any(re.search(rf"(dmg|reaction)[^.]{{0,60}}\b{re.escape(n)} deals|dealt by {re.escape(n)}\b", x)
-                        for x in [_norm(y) for y in _sentences(gamedata.clean(raw))] for n in names)
+        own_bonus = any(_search(rf"(dmg|reaction)[^.]{{0,60}}\b{re.escape(n)} deals|dealt by {re.escape(n)}\b", x)
+                        for x in [_norm(y) for y in _sentences(gamedata.clean(raw))] for n in names if n in x)
         if not found and not own_bonus and re.search(r"(lunar|reaction)[^;]*dmg bonus", values, re.I):
             # (not when the text says it's the character's own: Odette's "…increases the Stellar Glimmer
             # reaction DMG Odette deals")
@@ -785,8 +843,8 @@ def scan_character(char_id, name):
     def own_cooldown(text):  # "Lightning Blade's CD is decreased", "the CD of Inuzaka All-Round Defense"
         t = _norm(text)
         return bool(re.search(r"(that|this) skill's (cd|cooldown)|\bits (cd|cooldown)", t)) or any(
-            re.search(rf"(cd|cooldown) of (the |his |her )?(\w+'s )?{re.escape(o)}|{re.escape(o)}('s)? (cd|cooldown)", t)
-            for o in own_skills)
+            _search(rf"(cd|cooldown) of (the |his |her )?(\w+'s )?{re.escape(o)}|{re.escape(o)}('s)? (cd|cooldown)", t)
+            for o in own_skills if o in t)
 
     entries = [e for e in entries if not own_cooldown(e[3]) and (
         e[1].split()[0] != "utility" or len(e[1].split()) > 1 and e[1].split()[1] in _TYPE_KEYS
@@ -794,8 +852,10 @@ def scan_character(char_id, name):
     # buffs the character only gives themself, which the kit's wording doesn't make clear
     skipped = SELF_ONLY.get(name.replace("Lumine (", "Aether ("), ())
     entries = [e for e in entries if not any(e[0] == source and e[3].startswith(start) for source, start in skipped)]
+    entries = [(e[0], e[1], next((who for source, start, who in WHO_GETS.get(name, ()) if e[0] == source and e[3].startswith(start)), e[2]),
+                e[3], e[4] or (HEXEREI if e[0] == "Hexerei" else ""), *e[5:]) for e in entries]
     terms = {}
     if entries:
         used = " ".join(e[3] for e in entries)
-        terms = {t: list(v) for t, v in all_terms.items() if re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", used)}
+        terms = {t: list(v) for t, v in all_terms.items() if t in used and _search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", used)}
     return {"entries": [list(e) for e in entries], "terms": terms, "stacks": stacks}

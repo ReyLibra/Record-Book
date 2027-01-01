@@ -1,48 +1,27 @@
-"""Weapons / Artifacts pages: browse the game database, newest releases first."""
+"""Weapons / Artifacts pages: browse the game database, newest releases first, with the picked one's details beside it."""
 
-from pydantic import ValidationError
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import (
-    QComboBox,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListView,
-    QListWidgetItem,
-    QSlider,
-    QTextBrowser,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QRadialGradient, QTransform
+from PySide6.QtWidgets import QFrame, QLineEdit, QListWidgetItem, QWidget
 
+import amber
 import gamedata
+import look
 import weapon_sources
+from depth import PressedBox, RaisedBar, Stars, blurred, clear, draw_pressed, draw_raised, draw_shadow, gradient
+from database_parts import Fact, LevelRow, PickButton, PickGroup, gap, prose
 from gamedata import html_text, rich_html
+from look import Combo, Elided, Picture, label, rounded
+from picture_grid import PICTURE_ROLE, CardGrid
 from search import matches, signature_query
-from widgets import (
-    tint,
-    EvenGrid,
-    FilterGroup,
-    ImageTile,
-    RemoteIcon,
-    card_pixmap,
-    clear_layout,
-    filter_button,
-    glossary_tooltips,
-    section_header,
-)
+from widgets import FlowLayout, clear_layout
 
-GRID_CELL = QSize(124, 146)  # the Characters page's card + name cell
-
+PICTURE = 116
 TITLES = {"weapon": "Weapons", "artifact": "Artifacts"}
-SEARCH_WIDTH = 300
 NEW = "new"  # source filter: weapons the wiki doesn't list yet
+SIDE, SIDE_NARROW, NARROW = 388, 324, 1080  # the details' width (with its margins), by the page's
 
 # Artifact piece slots, in the game's order
-PIECE_ICON = 56  # the artifact set's pieces, in a row
 PIECE_SLOTS = {
     "EQUIP_BRACER": "Flower of Life",
     "EQUIP_NECKLACE": "Plume of Death",
@@ -50,24 +29,6 @@ PIECE_SLOTS = {
     "EQUIP_RING": "Goblet of Eonothem",
     "EQUIP_DRESS": "Circlet of Logos",
 }
-
-DETAIL_CSS = """
-<style>
-h3 { color: #ffffff; font-size: 12pt; font-weight: 700; margin-top: 16px; margin-bottom: 4px; }
-p { margin: 4px 0; color: #d6d9df; }
-.dim { color: rgba(255,255,255,0.55); }
-</style>
-"""
-
-
-def _unreleased_tag(detail):
-    """A gold UNRELEASED tag over the effect text, for a weapon / artifact set from the datamined data (empty
-    otherwise)."""
-    if not getattr(detail, "unreleased", False):
-        return ""
-    return ("<p style='margin: 2px 0 6px 0;'><span style='background-color: #3d3216; color: #f5c451; "
-            "font-size: 8.5pt; font-weight: 800;'>&nbsp;UNRELEASED&nbsp;</span>"
-            "<span class='dim' style='font-size: 8.5pt;'>&nbsp;&nbsp;Datamined: may change before release</span></p>")
 
 
 def _weapon_extras(weapon_id):
@@ -84,73 +45,139 @@ def _weapon_extras(weapon_id):
     return markup, curve
 
 
-def _stars(n):
-    return "★" * n
+def _used(image):
+    """The part of a picture that has something on it (a weapon's has a lot of room around it)."""
+    k = max(1, max(image.width(), image.height()) // 256)  # (looked for on a smaller one: that's enough, and quick)
+    small = image.scaled(max(1, image.width() // k), max(1, image.height() // k), Qt.IgnoreAspectRatio,
+                         Qt.SmoothTransformation).convertToFormat(QImage.Format_Alpha8)
+    data, wide, line = bytes(small.constBits()), small.width(), small.bytesPerLine()
+    rows = [data[y * line:y * line + wide] for y in range(small.height())]
+    down = [y for y, row in enumerate(rows) if max(row) > 24]
+    if not down:
+        return image
+    across = [x for x in range(wide) if max(row[x] for row in rows) > 24]
+    left, top, right, bottom = across[0] - 1, down[0] - 1, across[-1] + 2, down[-1] + 2
+    return image.copy(QRect(left * k, top * k, (right - left) * k, (bottom - top) * k).intersected(image.rect()))
 
 
-def _kicker(text):
-    label = QLabel(text)
-    label.setObjectName("FieldLabel")
-    return label
+class Showcase(QWidget):
+    """The picked one, large on its rarity's light, with its name under it."""
 
+    HIGH, TALL = 232, 330  # an artifact's, a weapon's
+    LEAN = 20  # how far a weapon leans, in degrees
+    WIDEST = 168  # a catalyst's size (they're drawn small: any larger, and it shows)
 
-class _SliderRow(QWidget):
-    """A labelled slider with a value badge on the right, Prydwen's level-slider style."""
-
-    def __init__(self, title, minimum, maximum, value, badge, on_change):
+    def __init__(self, splash):
+        """splash: a weapon, with a larger picture than its icon (the wish screen's). It stands whole over its name."""
         super().__init__()
-        self._badge_text = badge
-        self._on_change = on_change
-        v = QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(6)
-        head = QHBoxLayout()
-        head.addWidget(_kicker(title), 1)
-        self.badge = QLabel()
-        self.badge.setObjectName("LevelBadge")
-        head.addWidget(self.badge)
-        v.addLayout(head)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(minimum, maximum)
-        self.slider.setPageStep(1)
-        self.slider.setCursor(Qt.PointingHandCursor)
-        self.slider.valueChanged.connect(self._changed)
-        v.addWidget(self.slider)
-        self.slider.setValue(value)
-        self._changed(value)
+        self.setFixedHeight(self.TALL if splash else self.HIGH)
+        self._splash = splash
+        self._back, self._url, self._picture = look.RARITY[5], None, None
+        self._weapon, self._long = None, False  # the weapon by itself, leaning; whether it's a long one
+        self._made = None  # (the room it has, the screen's scale), it and its shadow at that size
+        self.words = look.vbox(self, (18, 0, 18, 4), 2)
+        self.words.addStretch()
 
-    def _changed(self, value):
-        self.badge.setText(self._badge_text(value))
-        self._on_change(value)
+    def show_item(self, entry):
+        self._back, self._url, self._picture = look.RARITY.get(entry.rarity), entry.icon, None
+        self._weapon = self._made = None
+        self.update()
+
+        def loaded(pm, url=entry.icon):
+            if url == self._url and pm is not None:
+                self._picture = pm
+                if self._splash:
+                    self._weapon = self._standing(pm)
+                self.update()
+
+        large = entry.icon.replace("UI_EquipIcon_", "UI_Gacha_EquipIcon_") if self._splash else entry.icon
+        gamedata.load_pixmap(large, loaded, fallback=entry.icon)
+
+    def _standing(self, pm):
+        image = _used(pm.toImage())
+        self._long = pm.height() > pm.width() * 1.4 and image.height() > image.width() * 1.4
+        if self._long:  # (it's drawn nearly upright)
+            image = _used(image.transformed(QTransform().rotate(self.LEAN), Qt.SmoothTransformation))
+        return image
+
+    def _room(self):
+        """Where the weapon goes: over its name (which can take two lines)."""
+        name = self.words.itemAt(1)
+        bottom = min(self.height() - 104, name.geometry().top() - 8 if name is not None else self.height())
+        return QRectF(24, 18, self.width() - 48, bottom - 18)
+
+    def _fitted(self, room, ratio):
+        """(where it goes, it), (where its shadow goes, that): made once for a size."""
+        key = room, ratio
+        if self._made is None or self._made[0] != key:
+            image = self._weapon
+            scale = min(room.width() / image.width(), room.height() / image.height())
+            if not self._long:
+                scale = min(scale, self.WIDEST / max(image.width(), image.height()))
+            wide, high = image.width() * scale, image.height() * scale
+            place = QRectF(room.center().x() - wide / 2, room.center().y() - high / 2, wide, high)
+            image = image.scaled(max(1, round(wide * ratio)), max(1, round(high * ratio)), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            edge = 48 / ratio  # around the shadow, for it to soften into
+            under = QImage(image.width() // 4 + 24, image.height() // 4 + 24, QImage.Format_ARGB32_Premultiplied)
+            under.fill(Qt.transparent)
+            q = QPainter(under)
+            q.setRenderHint(QPainter.SmoothPixmapTransform)
+            q.drawImage(QRectF(12, 12, image.width() / 4, image.height() / 4), image)
+            q.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            q.fillRect(under.rect(), clear("#000000", 130 if look.DARK else 70))
+            q.end()
+            self._made = (key, (place, QPixmap.fromImage(image)),
+                          (place.adjusted(5 - edge, 9 - edge, 5 + edge, 9 + edge), QPixmap.fromImage(blurred(under, 2))))
+        return self._made[1:]
+
+    def paintEvent(self, _event):
+        p = look.painter(self)
+        area, (top, low) = look.snap(p, self.rect()), self._back
+        w, h = area.width(), area.height()
+        room = self._room() if self._splash else None
+        p.setClipPath(rounded(area, 15, 15, 0, 0))
+        p.fillRect(area, gradient((0, 0), (0, h), ((0, QColor(look.mix(top, "#ffffff", 0.06))), (1, QColor(low)))))
+        glow = QRadialGradient(room.center() if room else QPointF(w / 2, h * 0.4), w * 0.55)
+        glow.setColorAt(0, clear("#ffffff", 74 if look.DARK else 190))
+        glow.setColorAt(1, clear("#ffffff", 0))
+        p.fillRect(area, glow)
+        if self._splash:  # the fade behind the name first: the weapon stays clear of it
+            foot = (room.bottom() - 14) / h
+            fade = (foot - 0.2, 0), (foot + 0.12, 215), (1, 255)
+        else:
+            fade = (0.4, 0), (0.78, 226), (1, 255)
+            if self._picture is not None:
+                pm = self._picture
+                high = h * 0.8
+                wide = high * pm.width() / pm.height()
+                look.put(p, QRectF((w - wide) / 2, h * 0.4 - high / 2, wide, high), pm)
+        p.fillRect(area, gradient((0, 0), (0, h), [(at, clear(look.CARD, a)) for at, a in fade]))
+        if self._weapon is not None and room.height() > 20:
+            for place, pm in reversed(self._fitted(room, self.devicePixelRatioF())):
+                look.put(p, place, pm)
+        p.end()
 
 
-DETAIL_MIN, DETAIL_MAX = 340, 480  # the detail panel's width range
+class SideCard(QFrame):
+    """The raised card the details are on."""
+
+    def paintEvent(self, _event):
+        p = look.painter(self, smooth=False)
+        area = look.snap(p, self.rect()).adjusted(0, 0, 0, -6)
+        draw_shadow(p, area, 16, 0.3)
+        draw_raised(p, area, 16)
+        p.end()
 
 
-class BrowsePage(QWidget):
+class PressedFact(Fact):
+    def paintEvent(self, _event):
+        p = look.painter(self, smooth=False)
+        draw_pressed(p, look.snap(p, self.rect()), 12, self.color)
+        p.end()
+
+
+class BrowsePage(look.Page):
     message = Signal(str)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # the detail panel takes ~40% of the page (within its range), the list the rest
-        self.detail.setFixedWidth(max(DETAIL_MIN, min(DETAIL_MAX, round(self.width() * 0.4))))
-        if self.type_group is None:
-            return
-        margins = self.layout().contentsMargins()
-        room = self.width() - self.detail.width() - self.layout().spacing() - margins.left() - margins.right()
-        one_row = (self.all_button.sizeHint().width() + self.rarity_group.sizeHint().width()
-                   + self.type_group.sizeHint().width() + 30) <= room
-        in_first = self.controls.indexOf(self.type_group) >= 0
-        if one_row and not in_first:
-            self.type_row.removeWidget(self.type_group)
-            self.controls.insertWidget(self.controls.count() - 1, self.type_group)
-        elif not one_row and in_first:
-            self.controls.removeWidget(self.type_group)
-            self.type_row.addWidget(self.type_group)
-            self.type_row.addStretch()
-        if one_row:  # (drop the second row's leftover stretch)
-            while self.type_row.count():
-                self.type_row.takeAt(0)
 
     def __init__(self, kind, store):
         super().__init__()
@@ -159,144 +186,111 @@ class BrowsePage(QWidget):
         self.index = None
         self.current_id = None
         self._request = 0
-        self._loaded = None  # what the detail panel is showing, for re-rendering on slider moves
+        self._loaded = None  # what the details are showing, for re-rendering on slider moves
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(28, 22, 28, 20)  # the same as the Characters and Buffs pages
-        layout.setSpacing(20)
+        layout = look.hbox(self, 0, 0)
 
-        # ----- left: header, Prydwen-style filter buttons, grid -----
-        left = QVBoxLayout()
-        left.setSpacing(10)
-        title, self.count_label = section_header(f"All {TITLES[kind]}")
-        left.addWidget(title)
-
-        # row 1: search, and (weapons) the source dropdown beside it; row 2: [All] + rarities, then the weapon types
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.search = QLineEdit(placeholderText=f"Search {TITLES[kind].lower()}…"
-                                + ("  (or a signature: “Nefer sig”)" if kind == "weapon" else ""))
-        self.search.setMaximumWidth(SEARCH_WIDTH * 2)
+        # ----- left: heading, filters, grid -----
+        left = look.vbox(margins=(24, 6, 14, 0), spacing=12)
+        top = look.hbox(margins=(0, 0, 10, 0), spacing=12)  # (the grid's scrollbar is beyond this)
+        top.addWidget(label(TITLES[kind], "LkHeading"))
+        self.count_label = label()
+        top.addWidget(self.count_label)
+        top.addStretch(1)
+        self.search = QLineEdit(placeholderText="Filter by name")
+        self.search.setObjectName("LkInput")
+        if kind == "weapon":
+            self.search.setToolTip("A weapon's name, or whose signature it is: “Nefer sig”")
+        self.search.setMinimumWidth(128)
+        self.search.setMaximumWidth(220)
+        self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.apply_filter)
-        top.addWidget(self.search, 1)
+        top.addWidget(self.search, 2)
         # where a weapon comes from (event, wish, crafting…), from the wiki (weapon_sources.py)
         # (a dropdown: ten sources don't fit as a row of buttons)
         self.source_box = None
         if kind == "weapon":
             weapon_sources.load_cache()
-            top.addSpacing(4)
-            kicker = QLabel("SOURCE")
-            kicker.setObjectName("FieldLabel")
-            top.addWidget(kicker)
-            self.source_box = QComboBox()
-            self.source_box.setMinimumWidth(150)
-            self.source_box.setMaximumWidth(260)
+            self.source_box = Combo()
+            self.source_box.setMinimumWidth(130)
+            self.source_box.setMaximumWidth(230)
+            self.source_box.setSizeAdjustPolicy(Combo.AdjustToMinimumContentsLengthWithIcon)
+            self.source_box.setMinimumContentsLength(14)
             self.source_box.setToolTip("Where the weapon comes from (from the Genshin Impact wiki)")
             self.source_box.currentIndexChanged.connect(lambda _: self.apply_filter())
-            top.addWidget(self.source_box, 1)
-        # the spare width goes after the row, so the label stays beside its dropdown in a wide window
-        top.addStretch()
+            top.addWidget(self.source_box)
         left.addLayout(top)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(4)
-        self.all_button = filter_button("All", tooltip="Clear all filters")
+        filters = QWidget()
+        row = FlowLayout(filters, spacing=6)
+        self.all_button = PickButton("All", tooltip="Clear all filters")
         self.all_button.setChecked(True)
         self.all_button.clicked.connect(self.clear_filters)
-        controls.addWidget(self.all_button)
+        row.addWidget(self.all_button)
         rarities = (5, 4, 3, 2, 1) if kind == "weapon" else (5, 4, 3)
         tip = "{}-star weapons" if kind == "weapon" else "Sets that go up to {}-star"
-        self.rarity_group = FilterGroup([(r, f"{r}★", None, tip.format(r)) for r in rarities])
+        buttons = {r: PickButton(f"{r}-star", tooltip=tip.format(r)) for r in rarities}
+        self.rarity_group = PickGroup(buttons, self)
         self.rarity_group.changed.connect(lambda _: self.apply_filter())
-        controls.addWidget(self.rarity_group)
+        for button in buttons.values():
+            row.addWidget(button)
         self.type_group = None
         if kind == "weapon":
-            controls.addSpacing(8)
-            self.type_group = FilterGroup(
-                [(t, "", gamedata.weapon_type_icon_url(t), gamedata.weapon_type_name(t)) for t in gamedata.WEAPON_TYPES]
-            )
+            row.addWidget(gap(4))
+            buttons = {t: PickButton(weapon=t, tooltip=gamedata.weapon_type_name(t)) for t in gamedata.WEAPON_TYPES}
+            self.type_group = PickGroup(buttons, self)
             self.type_group.changed.connect(lambda _: self.apply_filter())
-            controls.addWidget(self.type_group)
-        controls.addStretch()
-        left.addLayout(controls)
-        # (weapons) the weapon types move to their own row when the list side is too narrow for one row
-        self.controls = controls
-        self.type_row = QHBoxLayout()
-        self.type_row.setSpacing(4)
-        left.addLayout(self.type_row)
+            for button in buttons.values():
+                row.addWidget(button)
+        bar = look.hbox(margins=(0, 0, 10, 0))
+        bar.addWidget(RaisedBar(filters))
+        left.addLayout(bar)
         if self.source_box:
             self._fill_sources()
 
-        # same cards as the Characters grid
-        self.grid = EvenGrid(GRID_CELL + QSize(8, 8))
-        self.grid.setViewMode(QListView.IconMode)
-        self.grid.setIconSize(QSize(104, 104))
-        self.grid.setResizeMode(QListView.Adjust)
-        self.grid.setMovement(QListView.Static)
-        self.grid.setWordWrap(True)
-        self.grid.setSpacing(4)
-        self.grid.setStyleSheet("QListWidget { background: transparent; border: none; outline: 0; }")
+        self.grid = CardGrid(PICTURE, 2)
+        self.plain_under(self.grid)
         self.grid.currentItemChanged.connect(lambda item, _prev: item and self.show_item(item.data(Qt.UserRole)))
-        self.loading = QLabel("Loading game data…")
-        self.loading.setStyleSheet("color: rgba(255,255,255,0.55);")
+        self.loading = label("Loading game data…")
         left.addWidget(self.loading)
         left.addWidget(self.grid, 1)
         layout.addLayout(left, 1)
 
-        # ----- right: detail panel -----
-        self.detail = QFrame()
-        self.detail.setObjectName("Card")
-        # between DETAIL_MIN and DETAIL_MAX wide, so the page always fits the window (see resizeEvent)
-        self.detail.setMinimumWidth(DETAIL_MIN)
-        self.detail.setMaximumWidth(DETAIL_MAX)
-        d = QVBoxLayout(self.detail)
-        d.setContentsMargins(20, 20, 20, 20)
-        d.setSpacing(12)
-        head = QHBoxLayout()
-        self.tile = ImageTile(96)
-        self.tile.show_plus = False
-        self.tile.setCursor(Qt.ArrowCursor)
-        names = QVBoxLayout()
-        self.name_label = QLabel("Select an item")
-        self.name_label.setObjectName("CharName")
-        self.name_label.setWordWrap(True)
-        self.sub_label = QLabel("")
-        self.sub_label.setObjectName("CharTitle")
-        self.sub_label.setWordWrap(True)
-        names.addStretch()
-        names.addWidget(self.name_label)
-        names.addWidget(self.sub_label)
-        names.addStretch()
-        head.addWidget(self.tile)
-        head.addLayout(names, 1)
-        d.addLayout(head)
+        # ----- right: the picked one's details -----
+        self.side = QFrame()
+        self.side.setObjectName("LkSide")
+        s = look.vbox(self.side, (24, 6, 24, 20))
+        card = SideCard()
+        s.addWidget(card)
+        inside = look.vbox(card, (1, 1, 1, 7))
+        self.scroll = look.scroll_area(bar=False)  # (the wheel scrolls it)
+        inside.addWidget(self.scroll)
+        content = QWidget()
+        d = look.vbox(content, (0, 0, 0, 18), 14)
+        self.showcase = Showcase(kind == "weapon")
+        self.name_label = label("Select one", "LkHeading")
+        self.stars = Stars(15)
+        self.sub_label, self.under_label = label(), label()
+        for widget in (self.name_label, self.stars, self.sub_label, self.under_label):
+            if widget is not self.stars:
+                widget.setWordWrap(True)
+            self.showcase.words.addWidget(widget)
+        d.addWidget(self.showcase)
+        self.body = look.vbox(margins=(18, 0, 18, 0), spacing=14)
+        d.addLayout(self.body)
+        d.addStretch()
+        self.scroll.setWidget(content)
+        layout.addWidget(self.side)
 
-        # weapon sliders go here (level stats, refinement)
-        self.extras = QVBoxLayout()
-        self.extras.setSpacing(12)
-        d.addLayout(self.extras)
-
-        self.text = QTextBrowser()
-        self.text.setOpenExternalLinks(False)
-        glossary_tooltips(self.text)
-        self.text.setStyleSheet("border: none; background: transparent;")
-        d.addWidget(self.text, 1)
-
-        # artifact pieces, pinned to the bottom of the panel
-        self.pieces = QFrame()
-        self.pieces.setObjectName("PiecesBox")
-        self.pieces_layout = QGridLayout(self.pieces)
-        self.pieces_layout.setContentsMargins(0, 10, 0, 0)
-        self.pieces_layout.setHorizontalSpacing(10)
-        self.pieces_layout.setVerticalSpacing(6)
-        self.pieces.hide()
-        d.addWidget(self.pieces)
-        layout.addWidget(self.detail)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.side.setFixedWidth(SIDE_NARROW if self.width() < NARROW else SIDE)
 
     # ----- data -----
     def set_index(self, index):
         self.index = index
         self.loading.hide()
+        self.grid.blockSignals(True)
         self.grid.clear()
         # newest releases first; same release: higher rarity, then name
         entries = sorted(self._entries().values(), key=lambda e: e.name)
@@ -305,26 +299,15 @@ class BrowsePage(QWidget):
         for entry in entries:
             item = QListWidgetItem(entry.name)
             item.setData(Qt.UserRole, entry.id)
-            item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
-            item.setSizeHint(GRID_CELL)
+            item.setToolTip(entry.name)
             self.grid.addItem(item)
-            if self.kind == "weapon":  # with its type's symbol top-left (in white, where characters show their element)
-                def with_type(type_pm, item=item, entry=entry):
-                    type_pm = tint(type_pm, "#ffffff") if type_pm else None
-                    gamedata.load_pixmap(entry.icon, lambda pm: pm and item.setIcon(
-                        QIcon(card_pixmap(pm, type_pm, entry.rarity))), bulk=True)
-
-                gamedata.load_pixmap(gamedata.weapon_type_icon_url(entry.type), with_type)
-            else:
-                gamedata.load_pixmap(
-                    entry.icon,
-                    lambda pm, item=item, r=entry.rarity: pm and item.setIcon(QIcon(card_pixmap(pm, None, r))),
-                    bulk=True,
-                )
+            gamedata.load_pixmap(entry.icon, lambda pm, item=item, r=entry.rarity: pm and item.setData(
+                PICTURE_ROLE, look.tile_pixmap(pm, PICTURE, 12, look.RARITY.get(r), whole=True)), bulk=True)
+        self.grid.blockSignals(False)
         self._fill_sources()  # the counts follow the listed weapons (Unreleased on / off)
         self.apply_filter()
-        # never an empty detail panel: keep the item being shown, else open the first one in the grid
-        current = getattr(self, "current_id", None)
+        # never empty details: keep the item being shown, else open the first one in the grid
+        current = self.current_id
         if current not in self._entries():
             current = next((self.grid.item(i).data(Qt.UserRole) for i in range(self.grid.count())
                             if not self.grid.item(i).isHidden()), None)
@@ -333,6 +316,12 @@ class BrowsePage(QWidget):
 
     def _entries(self):
         return self.index.weapons if self.kind == "weapon" else self.index.artifacts
+
+    def show_type(self, kind):
+        """Only this weapon type (from the left panel)."""
+        self.clear_filters()
+        self.type_group.set_value(kind)
+        self.apply_filter()
 
     def clear_filters(self):
         self.rarity_group.set_value(None)
@@ -357,24 +346,27 @@ class BrowsePage(QWidget):
         self.source_box.blockSignals(True)
         self.source_box.clear()
         self.source_box.addItem("All sources", None)
-        for key, label, tip, _cat in weapon_sources.SOURCES:
-            self.source_box.addItem(f"{label}  ({counts.get(key, 0)})", key)
+        for key, text, tip, _cat in weapon_sources.SOURCES:
+            self.source_box.addItem(f"{text} ({counts.get(key, 0)})", key)
             self.source_box.setItemData(self.source_box.count() - 1, tip, Qt.ToolTipRole)
         if counts.get(NEW):  # new / upcoming / unreleased weapons the wiki hasn't filed yet
-            self.source_box.addItem(f"{weapon_sources.UNKNOWN}  ({counts[NEW]})", NEW)
+            self.source_box.addItem(f"{weapon_sources.UNKNOWN} ({counts[NEW]})", NEW)
         found = self.source_box.findData(current)
         self.source_box.setCurrentIndex(found if found >= 0 else 0)
         self.source_box.blockSignals(False)
+        # the list is as wide as its longest name, however narrow the box is
+        metrics = self.source_box.view().fontMetrics()
+        longest = max(metrics.horizontalAdvance(self.source_box.itemText(i)) for i in range(self.source_box.count()))
+        self.source_box.view().setMinimumWidth(longest + 40)
 
     def sources_updated(self):
-        """The wiki's weapon sources were read again: refilter, and refresh the source in the detail panel."""
+        """The wiki's weapon sources were read again: refilter, and refresh the source in the details."""
         if self.kind != "weapon" or not self.index:
             return
         self._fill_sources()
         self.apply_filter()
         if self._loaded:
-            info, w, _markup = self._loaded
-            self.sub_label.setText(self._weapon_subtitle(info, w))
+            self.under_label.setText(weapon_sources.label_of(self._loaded[0]))
 
     def apply_filter(self):
         if not self.index:
@@ -407,9 +399,39 @@ class BrowsePage(QWidget):
             )
             item.setHidden(hidden)
             shown += not hidden
-        self.count_label.setText(f"Showing {shown} {TITLES[self.kind].lower()}")
+        what = "weapon" if self.kind == "weapon" else "set"
+        self.count_label.setText(f"{shown} {what}{'' if shown == 1 else 's'}")
 
-    # ----- detail panel -----
+    # ----- back and forward (history.History) -----
+    def place(self):
+        """Which one is open and the type listed, and how the page is left."""
+        return (self.current_id, self.type_group.value if self.type_group else None), {"filters": self._filters()}
+
+    def still_there(self, which):
+        return which[0] is None or bool(self.index) and which[0] in self._entries()
+
+    def go_to(self, which, details):
+        if details["filters"] != self._filters():
+            rarity, kind, source, text = details["filters"]
+            self.rarity_group.set_value(rarity)
+            if self.type_group:
+                self.type_group.set_value(kind)
+            for widget in filter(None, (self.search, self.source_box)):
+                widget.blockSignals(True)
+            self.search.setText(text)
+            if self.source_box:
+                self.source_box.setCurrentIndex(max(0, self.source_box.findData(source)))
+            for widget in filter(None, (self.search, self.source_box)):
+                widget.blockSignals(False)
+            self.apply_filter()
+        if which[0] is not None and which[0] != self.current_id:
+            self.show_item(which[0])
+
+    def _filters(self):
+        return (self.rarity_group.value, self.type_group.value if self.type_group else None,
+                self.source_box.currentData() if self.source_box else None, self.search.text())
+
+    # ----- the details -----
     def show_item(self, item_id, visit=True):
         if not self.index or item_id not in self._entries():
             return
@@ -422,13 +444,13 @@ class BrowsePage(QWidget):
                 self.grid.scrollToItem(self.grid.item(i))
                 break
         entry = self._entries()[item_id]
-        self.tile.set_content([entry.icon], entry.rarity)
+        self.showcase.show_item(entry)
         self.name_label.setText(entry.name)
+        self.stars.set_count(entry.rarity)
         self.sub_label.setText("")
-        self._clear_extras()
-        self.pieces.hide()
+        self.under_label.setText("")
         self._loaded = None
-        self.text.setHtml(DETAIL_CSS + "<p class='dim'>Loading…</p>")
+        self._say("Loading…")
 
         self._request += 1
         request = self._request
@@ -442,115 +464,113 @@ class BrowsePage(QWidget):
         def done(detail, error):
             if request != self._request:
                 return
-            if isinstance(error, ValidationError):  # brand-new items often have incomplete data upstream
-                self.text.setHtml(
-                    DETAIL_CSS + "<p class='dim'>Project Amber doesn't have complete details for this item yet.</p>"
-                )
+            if isinstance(error, amber.Incomplete):  # (as brand-new items often are)
+                self._say("Project Amber doesn't have complete details for this item yet.")
                 return
             if error:
-                self.text.setHtml(DETAIL_CSS + f"<p>Couldn't load details (check your connection): {error}</p>")
+                self._say(f"Couldn't load details (check your connection): {error}")
                 return
+            clear_layout(self.body)
             if self.kind == "weapon":
                 self._show_weapon(entry, *detail)
             else:
                 self._show_artifact(entry, detail)
-            self.text.verticalScrollBar().setValue(0)
+            self.scroll.verticalScrollBar().setValue(0)
 
         gamedata.run_async(fetch, done)
 
-    def _clear_extras(self):
-        clear_layout(self.extras)
+    def _say(self, text):
+        clear_layout(self.body)
+        words = label(text)
+        words.setWordWrap(True)
+        self.body.addWidget(words)
+
+    def _unreleased(self, detail):
+        """A tag for a weapon / artifact set from the datamined data."""
+        if getattr(detail, "unreleased", False):
+            row = look.hbox(spacing=10)
+            row.addWidget(label("Unreleased", "LkBadge"))
+            row.addWidget(Elided("Datamined: may change before release"), 1)
+            self.body.addLayout(row)
 
     # ----- weapons: level slider for the stats, refinement slider for the passive -----
-    @staticmethod
-    def _weapon_subtitle(info, w):
-        return f"{_stars(w.rarity)}  {gamedata.weapon_type_name(info.type)}  ·  {weapon_sources.label_of(info)}"
-
     def _show_weapon(self, info, w, markup, curve):
-        self.sub_label.setText(self._weapon_subtitle(info, w))
+        self.sub_label.setText(f"{w.rarity}-star {gamedata.weapon_type_name(info.type)}")
+        self.under_label.setText(weapon_sources.label_of(info))
         self._loaded = (info, w, markup)
+        self._unreleased(w)
 
         if curve:
-            box = QFrame()
-            box.setObjectName("StatTile")
-            v = QVBoxLayout(box)
-            v.setContentsMargins(12, 10, 12, 12)
-            v.setSpacing(8)
-            tiles = QHBoxLayout()
-            tiles.setSpacing(6)
             values = {}
             max_level = gamedata.weapon_max_level(w)
+            tiles = look.hbox(spacing=8)
             for prop in gamedata.weapon_stats(w, curve, max_level):
-                tile = QFrame()
-                tile.setObjectName("InsetTile")
-                t = QVBoxLayout(tile)
-                t.setContentsMargins(10, 6, 10, 6)
-                t.setSpacing(0)
-                key = QLabel(gamedata.stat_name(prop).upper())
-                key.setObjectName("FieldLabel")
-                value = QLabel()
-                value.setObjectName("StatNumber")
-                t.addWidget(key)
-                t.addWidget(value)
-                values[prop] = value
+                tile = PressedFact(gamedata.stat_name(prop), "", look.TILE)
+                values[prop] = tile.value
                 tiles.addWidget(tile, 1)
 
             def show_level(level):
                 for prop, value in gamedata.weapon_stats(w, curve, level).items():
                     if prop in values:
-                        values[prop].setText(gamedata.format_stat(prop, value))
+                        values[prop].set_full(gamedata.format_stat(prop, value))
 
-            v.addWidget(_SliderRow("WEAPON STATS", 1, max_level, max_level, lambda n: f"LEVEL  {n}/{max_level}", show_level))
-            v.addLayout(tiles)
-            self.extras.addWidget(box)
+            self.body.addWidget(LevelRow("Weapon stats", 1, max_level, max_level, lambda n: f"Level {n} / {max_level}",
+                                         show_level))
+            self.body.addLayout(tiles)
 
-        if w.affix and len(w.affix.upgrades) > 1:
-            count = len(w.affix.upgrades)
-            self.extras.addWidget(
-                _SliderRow("REFINEMENT", 1, count, 1, lambda n: f"R{n}", lambda n: self._render_weapon_text(n))
-            )
-        else:
-            self._render_weapon_text(1)
-
-    def _render_weapon_text(self, refinement):
-        if not self._loaded:
-            return
-        info, w, markup = self._loaded
-        parts = [_unreleased_tag(w)]
         if w.affix:
-            n = refinement - 1
-            up = w.affix.upgrades[min(n, len(w.affix.upgrades) - 1)]
-            text = markup[n] if n < len(markup) else up.description
-            parts.append(f"<h3>{html_text(w.affix.name)} <span class='dim'>· R{refinement}</span></h3>")
-            parts.append(f"<p>{rich_html(text)}</p>")
-        if w.description:  # the lore goes last
-            parts.append(f"<h3>Description</h3><p class='dim'>{html_text(w.description)}</p>")
-        position = self.text.verticalScrollBar().value()
-        self.text.setHtml(DETAIL_CSS + "".join(parts))
-        self.text.verticalScrollBar().setValue(position)
+            title = label(gamedata.clean(w.affix.name), "LkCardTitle")
+            title.setWordWrap(True)
+            text = prose("")
 
-    # ----- artifacts: set bonuses, pieces pinned at the bottom -----
+            def show_refinement(refinement):
+                n = refinement - 1
+                up = w.affix.upgrades[min(n, len(w.affix.upgrades) - 1)]
+                text.setText(rich_html(markup[n] if n < len(markup) else up.description))
+
+            count = len(w.affix.upgrades)
+            if count > 1:
+                self.body.addWidget(LevelRow("Refinement", 1, count, 1, lambda n: f"R{n}", show_refinement))
+            else:
+                show_refinement(1)
+            passive = look.vbox(spacing=4)
+            passive.addWidget(title)
+            passive.addWidget(text)
+            self.body.addLayout(passive)
+        if w.description:  # the lore goes last
+            self.body.addWidget(look.Rule())
+            lore = look.vbox(spacing=4)
+            lore.addWidget(label("Description", "LkCardTitle"))
+            lore.addWidget(prose(html_text(w.description)))
+            self.body.addLayout(lore)
+
+    # ----- artifacts: set bonuses, then the pieces -----
     def _show_artifact(self, info, a):
         rarities = sorted(a.rarity_list)
-        self.sub_label.setText(f"Artifact set  ·  {rarities[0]}★ – {rarities[-1]}★")
-        parts = [_unreleased_tag(a)]
-        for n, bonus in zip((2, 4), info.bonuses):
-            parts.append(f"<h3>{n}-piece bonus</h3><p>{rich_html(bonus)}</p>")
-        self.text.setHtml(DETAIL_CSS + "".join(parts))
-
-        # the pieces in one row (flower, plume, sands, goblet, circlet); hover one for its name and slot
-        clear_layout(self.pieces_layout)
+        self.sub_label.setText("Artifact set")
+        self.under_label.setText(f"{rarities[0]}-star to {rarities[-1]}-star" if len(rarities) > 1 else f"{rarities[0]}-star")
+        self._unreleased(a)
         order = list(PIECE_SLOTS)
-        pieces = sorted(a.artifacts, key=lambda p: order.index(p.pos) if p.pos in order else len(order))
-        self.pieces_layout.addWidget(_kicker("PIECES"), 0, 0, 1, max(1, len(pieces)))
-        for col, piece in enumerate(pieces):
-            icon = RemoteIcon(PIECE_ICON)
-            icon.set_url(piece.icon)
-            icon.setStyleSheet("background: rgba(0,0,0,0.28); border: 1px solid #33343a;")
-            icon.setToolTip(f"<b>{html_text(piece.name)}</b><br>"
-                            f"<span style='color: rgba(255,255,255,0.55)'>{PIECE_SLOTS.get(piece.pos, piece.pos)}</span>")
-            self.pieces_layout.addWidget(icon, 1, col)
-        for col in range(self.pieces_layout.columnCount()):
-            self.pieces_layout.setColumnStretch(col, 0)
-        self.pieces_layout.setColumnStretch(len(pieces), 1)  # keep the row on the left
-        self.pieces.show()
+        found = sorted(a.artifacts, key=lambda p: order.index(p.pos) if p.pos in order else len(order))
+        pictures = look.hbox(spacing=6)
+        size = 53 if self.side.width() == SIDE else 41
+        for piece in found:
+            picture = Picture(piece.icon, size, 12, look.RARITY.get(info.rarity), whole=True)
+            picture.setToolTip(f"{gamedata.clean(piece.name)}\n{PIECE_SLOTS.get(piece.pos, piece.pos)}")
+            pictures.addWidget(picture)
+        pictures.addStretch()
+        self.body.addLayout(pictures)
+        for pieces, bonus in zip((2, 4), info.bonuses):
+            box = PressedBox(look.TILE, 12)
+            v = look.vbox(box, (14, 12, 14, 14), 6)
+            v.addWidget(label(f"{pieces}-piece", "LkTagPill"), 0, Qt.AlignLeft)
+            v.addWidget(prose(rich_html(bonus)))
+            self.body.addWidget(box)
+        self.body.addWidget(label("Pieces", "LkCardTitle"))
+        for piece in found:
+            row = look.hbox(spacing=10)
+            slot = label(PIECE_SLOTS.get(piece.pos, piece.pos))
+            slot.setFixedWidth(126)
+            row.addWidget(slot)
+            row.addWidget(Elided(gamedata.clean(piece.name), "LkStrong"), 1)
+            self.body.addLayout(row)

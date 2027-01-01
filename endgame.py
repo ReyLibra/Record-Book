@@ -12,10 +12,11 @@ The fetch_* functions block; the UI calls them through gamedata.run_async().
 
 import json
 import time
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 
+import net
 from gamedata import ASSETS, CACHE_DIR
 
 DATA = "https://api.lunaris.moe/data/"
@@ -27,6 +28,7 @@ FMT = "%Y-%m-%d %H:%M:%S"
 THEATER_LAUNCH = "2024-07-01"  # older Theater entries are the game's tests from before it came out
 THEATER_SEASON_OFFSET = 0  # a season's number is its id
 THEATER_VERSIONS = 6  # how many of Lunaris's newest data versions a season's real schedule is looked for in
+AT_ONCE = 6  # how many files are read side by side: one after another, they held up the first start by seconds
 STYGIAN_LEVELS = ["Hard", "Menacing", "Fearless", "Dire"]  # its four level-90+ difficulties, in order
 THEATER_LEVELS = {"1": "Easy", "2": "Normal", "3": "Hard", "4": "Visionary", "5": "Lunar"}
 THEATER_ELEMENTS = {2: "PYRO", 3: "HYDRO", 4: "DENDRO", 5: "ELECTRO", 6: "CRYO", 7: "ANEMO", 8: "GEO"}
@@ -43,9 +45,7 @@ def _get(url, name):
     if file.exists() and time.time() - file.stat().st_mtime < MAX_AGE:
         return json.loads(file.read_text(encoding="utf-8"))
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://lunaris.moe/"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(net.get(url, {"User-Agent": "Mozilla/5.0", "Referer": "https://lunaris.moe/"}, timeout=30))
     except Exception:
         if file.exists():
             return json.loads(file.read_text(encoding="utf-8"))
@@ -117,6 +117,18 @@ def _status(entry, now):
     return "live" if entry["start"] <= now else "upcoming"
 
 
+def _read_all(jobs):
+    """Read [(address, file name)] side by side: their data in the same order, None for what can't be read."""
+    def one(job):
+        try:
+            return _get(*job)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        return list(pool.map(one, jobs))
+
+
 # ----- lists -----
 def fetch_abyss_list():
     latest = versions()[0]
@@ -140,12 +152,9 @@ def fetch_theater_list():
     # each season from the newest data that has it for real (a test build's data can have every season as a
     # placeholder: 7.2.50's were one day each, with no elements and no stages)
     raw = {}
-    for version in versions()[:THEATER_VERSIONS]:
-        try:
-            listed = _get(f"{DATA}{version}/roleplaylist.json", f"roleplaylist-{version}.json")
-        except Exception:
-            continue
-        for key, item in listed.items():
+    for listed in _read_all([(f"{DATA}{version}/roleplaylist.json", f"roleplaylist-{version}.json")
+                             for version in versions()[:THEATER_VERSIONS]]):
+        for key, item in (listed or {}).items():
             if key not in raw or (not _real_season(raw[key]) and _real_season(item)):
                 raw[key] = item
     entries = []
@@ -162,14 +171,13 @@ def fetch_theater_list():
 
 def fetch_stygian_list():
     entries = []
-    schedule_id = STYGIAN_FIRST
-    while True:  # one per version; the newest is the first that isn't there
-        try:
-            item = _get(f"{STYGIAN_DATA}{schedule_id}.json", f"stygian-{schedule_id}.json")
-        except Exception:
+    while True:  # one per version, up to the first that isn't there
+        first = STYGIAN_FIRST + len(entries)
+        found = _read_all([(f"{STYGIAN_DATA}{n}.json", f"stygian-{n}.json") for n in range(first, first + 3 * AT_ONCE)])
+        there = found.index(None) if None in found else len(found)
+        entries += found[:there]
+        if there < len(found):
             break
-        entries.append(item)
-        schedule_id += 1
     known = [e.get("challengeName", "") for e in entries]
     out = []
     previous_end = None
@@ -191,13 +199,14 @@ def fetch_stygian_list():
 
 def fetch_all():
     """{"abyss", "theater", "stygian"}: each a list of entries, oldest first."""
-    result = {}
-    for key, fn in (("abyss", fetch_abyss_list), ("theater", fetch_theater_list), ("stygian", fetch_stygian_list)):
+    def one(fn):
         try:
-            result[key] = fn()
+            return fn()
         except Exception:
-            result[key] = []
-    return result
+            return []
+
+    with ThreadPoolExecutor(3) as pool:
+        return dict(zip(("abyss", "theater", "stygian"), pool.map(one, (fetch_abyss_list, fetch_theater_list, fetch_stygian_list))))
 
 
 def mark(entries, now):
@@ -244,9 +253,7 @@ STYGIAN_MOE = "https://www.stygian.moe"
 
 
 def _page(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", "replace")
+    return net.get(url, {"User-Agent": "Mozilla/5.0"}, timeout=30).decode("utf-8", "replace")
 
 
 def fetch_stygian_moe():
@@ -307,10 +314,6 @@ def stygian_moe_entry(bosses, name):
 # ----- pictures -----
 def monster_icon(icon):
     return f"{ASSETS}monster/{icon}.png" if icon else None
-
-
-def blessing_icon(icon):
-    return f"{LUNARIS_ASSETS}tower/{icon}.png" if icon else None
 
 
 def stygian_image(icon):

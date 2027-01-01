@@ -32,9 +32,9 @@ TYPES = {
 # who a buff goes to: key -> (badge label, tooltip)
 WHO = {
     "team": ("Team", "The whole party, including the character giving it"),
-    "others": ("Team · excl. self", "The rest of the party, not the character giving it"),
+    "others": ("Team, not self", "The rest of the party, not the character giving it"),
     "active": ("Active", "Only the character on the field"),
-    "self_active": ("Self + Active", "The character giving it and the one on the field"),
+    "self_active": ("Self and active", "The character giving it and the one on the field"),
     "enemy": ("Enemies", "A debuff on enemies, so it helps everyone hitting them"),
     "self": ("Self only", "Only the character giving it"),
 }
@@ -54,11 +54,10 @@ ELEMENT_TAGS = {
 # entry flags: key -> (label, tooltip); none in use at the moment
 FLAGS = {}
 
-LEGEND = (
-    "Read automatically from each character's kit (the updated text where a kit was reworked), so double-check "
-    "in game. Hover an underlined name for what it is and where it comes from. "
-    "E = Skill · Q = Burst · A1/A4 = Ascension passives · C1–C6 = Constellations · "
-    "Quills = additive DMG that depletes on hit"
+LEGEND = "E is Skill, Q is Burst, A1 and A4 are passives, C1 to C6 are constellations."
+LEGEND_TIP = (
+    "Read automatically from each character's kit (the updated text where a kit was reworked), so double-check in game. "
+    "Hover an underlined name for what it is and where it comes from. Quills are additive DMG that runs out on hit."
 )
 
 HEXEREI = "Hexerei: 2+ Hexerei characters in the party"
@@ -69,6 +68,6 @@ def source_kind(source):
     """'constellation' (C1–C6), 'special' (Lunar / Stellar / Hexerei / Passive) or 'talent'."""
     if source[:1] == "C" and source[1:2].isdigit():
         return "constellation"
-    if source in ("Lunar", "Stellar", "Hexerei", "Passive"):
+    if source in ("Lunar", "Stellar", "Hexerei", "Passive", "Accord", "Grand Accord", "Enlightenment"):
         return "special"
     return "talent"

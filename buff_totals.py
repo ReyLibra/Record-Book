@@ -19,6 +19,7 @@ It reads text, so it's a summary: each line still says exactly what it does.
 """
 
 import re
+from functools import lru_cache
 
 ELEMENTS = ("Pyro", "Hydro", "Electro", "Cryo", "Anemo", "Geo", "Dendro", "Physical")
 REACTIONS = ("Lunar-Charged", "Lunar-Bloom", "Lunar-Crystallize", "Stellar-Conduct", "Stellar Glimmer", "Stellar Swirl",
@@ -50,6 +51,7 @@ _KEYWORDS = [
     (r"energy recharge", "Energy Recharge"),
     (r"(?:incoming )?healing bonus", "Healing Bonus"),
     (r"shield strength", "Shield Strength"),
+    (r"\belemental res and physical res\b|\bphysical res and elemental res\b", "Elemental & Physical RES shred"),
     (rf"\b((?:{_EL})(?:\s+res)?(?:{_JOIN}(?:{_EL})(?:\s+res)?)*)\s+res\b", "{0} RES shred"),
     (r"elemental res|\bres\b", "RES shred"),
     (r"def bonus|\bdef\b", "DEF"),
@@ -121,6 +123,8 @@ def _keywords(clause):
                                               clause[max(0, m.start() - 40):m.start()], re.I):
                 found.append((m.start(), m.end(), "(basis)"))  # "based on Dahlia's Max HP", "every 1,000 Max HP"
                 continue
+            if name == "Max HP" and re.match(r"\s+is (?:at|above|below|higher|lower|greater|less)\b", clause[m.end():], re.I):
+                continue  # a condition ("increased by 200 when HP is above 50%")
             stat = name
             if "{0}" in name:
                 stat = name.format(_join_names(_names(m.group(1))))
@@ -178,6 +182,11 @@ def _base_dmg_passive(text):
 
 def amounts(text, name="", tags=""):
     """[(stat, value, unit, scaling, cap, additional)] read from one buff line."""
+    return list(_amounts(text, name, tags))
+
+
+@lru_cache(maxsize=4096)  # (every filter change asks again for the same lines, and reading one takes a while)
+def _amounts(text, name, tags):
     out = []
     owner = [n for n in {name, name.split()[0] if name else "", name.split()[-1] if name else ""} if n]
     tag_set = set(tags.split())
@@ -206,7 +215,14 @@ def amounts(text, name="", tags=""):
             target = _nearest(_keywords(key), len(key), len(key))
             if target in ("DEF", "ATK", "EM", "Max HP") and tag_set and _TAG_OF.get(target) not in tag_set:
                 continue  # the table's other values (Eula's own DEF on her RES shred line)
+            if target == "RES shred":  # "RES Decrease 15.0%" on Shenhe's line about Cryo and Physical RES
+                lowered = [e for e in ELEMENTS if ("phys" if e == "Physical" else e.lower()) in tag_set]
+                if lowered and "any" not in tag_set:
+                    target = f"{_join_names(lowered)} RES shred"
             if of and m.group(2) and "ratio" not in low:  # "Lunar-Bloom DMG Increase 400.0% Elemental Mastery"
+                one = [e for e in ELEMENTS if e.lower() in tag_set]
+                if target == "DMG Bonus" and len(one) == 1:  # Shenhe's Icy Quills: "DMG Bonus 82.2% ATK", on Cryo DMG
+                    target = f"{one[0]} DMG"
                 out.append((f"{of} as {target or 'DMG'}", float(m.group(1)), "%", "", False, False))
             elif "ratio" in low and of:  # "ATK Bonus Ratio 15.00% ATK": a share of the character's ATK
                 out.append((f"{of} as {target or of}", float(m.group(1)), "%", "", False, False))
@@ -225,6 +241,8 @@ def amounts(text, name="", tags=""):
                     if not named and tag_set and not tag_set & {"dmg", "quills", "reaction"}:
                         continue  # the talent's table on a line about something else (Candace's Hydro Infusion)
                     target = named[0] if named else target
+                    if "taken" in tag_set and target == "DMG Bonus":  # Mona's Omen
+                        target = "DMG taken"
                 out.append((target, float(m.group(1)), m.group(2), table_scaling, False, False))
         text = text[:table.start()]
 
@@ -302,7 +320,7 @@ def amounts(text, name="", tags=""):
                 if raised and raised[0] in ("ATK", "EM", "DEF", "Max HP"):
                     into = raised[0]
                 if into == "DMG":  # the DMG named before it ("…their Lunar-Bloom DMG is further increased by…")
-                    named = [stat for s_, e_, stat in keys if e_ <= at and stat.endswith("DMG")]
+                    named = [stat for _, e_, stat in keys if e_ <= at and stat.endswith("DMG")]
                     into = named[-1] if named else "DMG"
                 out.append((f"{what} as {into}", _value(m.group(1)), "%", "", False, additional))
                 continue
@@ -558,7 +576,6 @@ def totals(buffs, stacking=(), name=""):
 # reaction"… A function gets whether constellations are shown (C6) and returns the line; None drops it.
 OVERRIDES = {
     "Chevreuse": {"C6": "+60% Pyro & Electro DMG Bonus (20% per stack, max 3 stacks)"},
-    "Dehya": {"C2": "+50% coordinated attack DMG (Fiery Sanctum's, not the party's DMG Bonus)"},
     "Durin": {"A1": "+20% Pyro & corresponding Elemental RES shred",
               "Hexerei": "A1's effects +75% (+35% Pyro & corresponding Elemental RES shred)",
               "C2": "+50% Pyro & corresponding Elemental DMG Bonus"},
@@ -593,4 +610,107 @@ OVERRIDES = {
                      "+35% Lunar-Bloom DMG (at 50,000 Max HP)"},
     "Aether (Dendro)": {"A1": "+60 EM (6 per second, max 10 levels)",
                         "C6": "+12% Dendro DMG Bonus, +12% corresponding Elemental DMG Bonus"},
+}
+
+
+def headline(buff, name="", beside=()):
+    """What one line gives, in a few words ("+15% Pyro DMG Bonus"), or "" if its text has no amount to read.
+    beside: every line of the same source, itself included."""
+    name = re.sub(r"^Lumine \(", "Aether (", name)
+    for words, text in HEADLINES.get(name, ()):
+        if words in buff.text:
+            return text(buff.text) if callable(text) else text
+    alone = len(beside) < 2
+    found = _of_line([buff], name, alone)
+    twins = [b for b in beside if b is not buff and _of_line([b], name, alone) == found]
+    if found and twins:
+        tags = set(buff.tags.split())
+        if ("res" in tags) != ("dmg" in tags) and any(set(b.tags.split()) != tags for b in twins):
+            # one table under two lines, a shred and a DMG bonus (Faruzan): each its own part of it
+            parts = [p for p in found.split(", ") if ("RES shred" in p) == ("res" in tags)]
+            found = ", ".join(parts) or found
+        else:
+            first = next(b for b in beside if b is buff or b in twins)
+            if first is not buff and (first.who, first.condition) == (buff.who, buff.condition) \
+                    and _of_line([first, buff], name, alone) == found:
+                found += " (same as above)"  # two sentences about one buff: it doesn't count twice
+    raised = re.match(r"([NEQ])\(1[1-3]\):", buff.text)
+    return f"{found} (replaces {raised[1]})" if found and raised else found
+
+
+def _of_line(buffs, name, overrides):
+    """The lines' amounts without their source. overrides: whether OVERRIDES counts (it's worded for a whole source)."""
+    return ", ".join(line.split(": ", 1)[1] for line in totals(buffs, (), name if overrides else f"{name} "))
+
+
+def _cleansing(text):
+    """Pingmo's Cleansing: the talent's table has both of its amounts."""
+    attack, off_field = re.findall(r"([\d.]+)% ATK", text)[-2:]
+    more = " (replaces E)" if text.startswith("E(") and "talent level" in text else ""
+    return f"+{attack}% of ATK as Normal, Charged & Plunging Attack DMG, +{off_field}% of ATK as off-field Skill & Burst DMG{more}"
+
+
+def _royal_guard(text):
+    """Danica's Burst raises ATK by a share of her ATK (its table only says "ATK Bonus Ratio")."""
+    share, most = re.search(r"ATK Bonus Ratio ([\d.]+)%; Max ATK Bonus ([\d.]+)", text).groups()
+    more = " (replaces Q)" if text.startswith("Q(") and "talent level" in text else ""
+    return f"+{float(share):g}% of ATK as ATK (up to {float(most):g} ATK){more}"
+
+
+# Per character, [(words from a line, its headline)] where the text has no amount in a form that can be read, or more than
+# one line shares it. The words include the amount: should the game change it, the line is read like any other again.
+_WEAPONS = "Sword, Claymore & Polearm"
+HEADLINES = {
+    "Barbara": [("Melody Loop is reduced by 12%", "-12% Stamina Consumption")],
+    "Chongyun": [("weapons will be infused with Cryo", f"Cryo Infusion ({_WEAPONS})"),
+                 ("CD time decreased by 15%", "-15% Skill & Burst CD")],
+    "Diona": [("Movement SPD increased by 10% and their Stamina Consumption decreased by 10%",
+               "+10% Movement SPD, -10% Stamina Consumption")],
+    "Mona": [("damage of that Vaporize reaction by 5%", "+5% Vaporize DMG per stack"),
+             ("Electro-Charged DMG increases by 15%", "+15% Hydro-related reaction DMG"),
+             ("enhanced to 160% of its original effect", "+24% Hydro-related reaction DMG when triggered off-field")],
+    "Sucrose": [("nearby Hexerei party members' Normal Attack", "+7.14% DMG Bonus for Hexerei characters")],
+    "Kujou Sara": [("with the same ATK Bonus as given by the Elemental Skill", "Same ATK Bonus as E")],
+    "Kamisato Ayato": [("15% increased Normal Attack SPD", "+15% Normal Attack SPD")],
+    "Cyno": [("Elemental Mastery is increased by 200", "+200 EM (passed on when switching from Cyno)")],
+    "Candace": [("will obtain a Hydro Infusion", f"Hydro Infusion ({_WEAPONS})")],
+    "Lauma": [("CRIT Rate fixed at 15%, and CRIT DMG fixed at 100%", "Bloom-related reactions can CRIT: 15% CRIT Rate, 100% CRIT DMG")],
+    "Nahida": [("CRIT Rate and CRIT DMG are fixed at 20% and 100%",
+                "Bloom-related reactions & Burning can CRIT: 20% CRIT Rate, 100% CRIT DMG")],
+    "Yumemizuki Mizuki": [("CRIT Rate fixed at 30%, and CRIT DMG fixed at 100%", "Swirl can CRIT: 30% CRIT Rate, 100% CRIT DMG")],
+    "Vodyanitsa": [("increases the CRIT DMG from Hydro DMG and Cryo DMG dealt by your own currently active party member by 50%",
+                    "+50% Hydro & Cryo CRIT DMG")],
+    "Raiden Shogun": [("Elemental Burst CD by 1s", "-1s Burst CD per hit (5 hits at most)")],
+    "Aloy": [("nearby party members' ATK is increased by 8%", "+8% ATK")],
+    "Alhaitham": [("other nearby party members by 30 for", "+30 EM per Mirror (up to 90)")],
+    "Albedo": [("will also increase by 125 for", "Same +125 EM as A4, without his Burst")],
+    "Rosaria": [("by 15% of Rosaria's CRIT Rate", "+15% of her CRIT Rate as CRIT Rate (up to 15%)")],
+    "Gorou": [('"Crunch": +40%', "+40% Geo CRIT DMG (with 3 Geo characters)")],
+    "Layla": [("Normal and Charged Attack DMG to increase based on 5%", "+5% of Max HP as Normal & Charged Attack DMG (Quills)")],
+    "Linnea": [("equal to 75% of Linnea's DEF", "+75% of DEF as Lunar-Crystallize DMG (Quills)")],
+    "Thoma": [("Normal, Charged, and Plunging Attacks is increased by 15%", "+15% Normal, Charged & Plunging Attack DMG")],
+    "Xilonen": [("deal 65% of Xilonen's DEF", "+65% of DEF as Normal, Charged & Plunging Attack DMG (Quills)")],
+    "Aino": [("Lunar-Crystallize reactions is increased by 15%", "+15% DMG for Electro-Charged, Bloom & Lunar reactions"),
+             ("aforementioned reactions will be further increased by 20%", "+20% more DMG for those reactions")],
+    "Mitya": [("gain 30 Elemental Mastery for each Gradient Beacon", "+30 EM per Gradient Beacon")],
+    "Valeriy": [("equal to 0.9% of Valeriy's ATK", "+0.9% of ATK as Stellar-Conduct DMG per Impact Momentum point (Quills)"),
+                ("equal to 0.3% of Valeriy's ATK", "+0.3% of ATK as Electro DMG per Impact Momentum point (Quills)")],
+    "Alyosha": [("each time Tugarin attacks the opponent, he will also apply", "Hunter's Precision (E's ATK bonus) for the party")],
+    "Aether (Dendro)": [("gain 12% DMG Bonus for the corresponding element", "+12% corresponding Elemental DMG Bonus")],
+    "Danica": [("Max ATK Bonus", _royal_guard),
+               ("Cleaner form by 120%", "Q's form bonuses: +120% (Cleaner), +100% (Royal Guard)"),
+               ("by 10% for every 1000 ATK Danica has, up to a maximum increase of 40%",
+                "+10% Stellar-Conduct DMG per 1,000 ATK (up to 40%)"),
+               ("capped at 10% CRIT Rate and 100% CRIT DMG", "Up to +10% CRIT Rate and +100% CRIT DMG")],
+    "Anastasya": [("Elemental Mastery bonuses to 130% of their original values", "Accolades' CRIT DMG, ATK & EM bonuses x1.3")],
+    "Odette": [("increased by 50% of Snow Swan Dream", "+50% of Snow Swan's Dream's effects as Stellar Glimmer DMG")],
+    "Shenhe": [("Press: Elemental Skill and Elemental Burst DMG increased by 15%",
+                "+15% Skill & Burst DMG or +15% Normal, Charged & Plunging Attack DMG")],
+    "Pingmo": [("1.6% All Elemental DMG Bonus for every 100 ATK", "+1.6% Elemental DMG Bonus per 100 ATK (up to 40%)"),
+               ("Off-Field Elemental Skill or Elemental Burst DMG Increase", _cleansing),
+               ("using a maximum of 2500 of", "Cleansing counts up to 2,500 ATK"),
+               ("is raised to 3,000", "Cleansing counts up to 3,000 ATK"),
+               ("granting Pingmo 3 Cleansing stacks", "3 Cleansing stacks, +1 per Enigma"),
+               ("creation interval decreased by 0.4s", "-0.4s Enigma interval & CD per other Liyue character"),
+               ("changed to 160% of its original value", "Cleansing's DMG increase x1.6")],
 }

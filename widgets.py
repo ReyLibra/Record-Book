@@ -1,38 +1,49 @@
 """Shared widgets, icons and the dark theme for Record Book."""
 
+import ctypes
+import math
+import re
+import threading
+import time
+
+import shiboken6
 from PySide6.QtCore import (
-    QAbstractAnimation,
-    QEasingCurve,
     QEvent,
     QObject,
+    QPoint,
     QPointF,
-    QPropertyAnimation,
-    QRectF,
+    QRect, QRectF,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
-    QFont,
     QIcon,
-    QLinearGradient,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
-    QRadialGradient,
+    QRegion,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QAbstractScrollArea,
-    QGridLayout,
-    QHBoxLayout,
+    QAbstractSlider,
+    QAbstractSpinBox,
+    QApplication,
+    QBoxLayout,
+    QComboBox,
     QLabel,
     QLayout,
     QListWidget,
-    QToolButton,
+    QPlainTextEdit,
+    QScrollArea,
+    QScrollBar,
     QWidget,
 )
 
@@ -40,42 +51,388 @@ import gamedata
 import theme
 
 
-class SmoothScroller(QObject):
-    """App-wide smooth scrolling: mouse-wheel steps on any scrollable area glide to their target
-    instead of jumping. Install once with app.installEventFilter(SmoothScroller(app)).
+class AppEvents(QObject):
+    """One event filter for the whole app, handing each event to the filters that want that kind (their WANTS). Qt calls
+    into Python for every event and every filter, so with each of them installed by itself all of the app was slower.
+    The filters are asked in the order they're given."""
 
-    When an area is already at its end, the wheel event is left alone so it scrolls the area
-    around it, as normal.
-    """
+    def __init__(self, app, *filters):
+        super().__init__(app)
+        self._wanted = {}
+        for one in filters:
+            for kind in one.WANTS:
+                self._wanted.setdefault(kind, []).append(one.eventFilter)
+        app.installEventFilter(self)
 
-    DURATION_MS = 260
-    STEP_PX = 120  # per wheel notch
+    def eventFilter(self, obj, event):
+        for wants in self._wanted.get(event.type(), ()):
+            if wants(obj, event):
+                return True
+        return False
+
+
+class KeyboardFocus(QObject):
+    """Marks the button reached with Tab (its property "keys"), for the look to put a line around it. Not one that was clicked."""
+
+    WANTS = (QEvent.FocusIn, QEvent.FocusOut)
+
+    def eventFilter(self, obj, event):
+        if isinstance(obj, QAbstractButton):
+            on = event.type() == QEvent.FocusIn and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+            if on != bool(obj.property("keys")):
+                obj.setProperty("keys", on)
+                obj.style().unpolish(obj)
+                obj.style().polish(obj)
+        return False
+
+
+class _Refresh(QObject):
+    """Says when the screen has shown a frame, while it's asked to: a timer runs a little faster or slower than the screen,
+    so now and then a step would be seen twice, or not at all."""
+
+    shown = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._animations = {}  # scrollbar -> (animation, target)
+        self._go, self._heard = threading.Event(), True
+        self.at = 0.0  # when the last one was
+        self.works = QApplication.platformName() == "windows"
+        if self.works:
+            threading.Thread(target=self._watch, name="screen refresh", daemon=True).start()
 
+    def start(self):
+        self._heard = True
+        self._go.set()
+
+    def stop(self):
+        self._go.clear()
+
+    def heard(self):
+        """The last one was dealt with. (One that comes before that is left out: they'd pile up.)"""
+        self._heard = True
+
+    def _watch(self):
+        wait = ctypes.WinDLL("dwmapi").DwmFlush
+        while True:
+            self._go.wait()
+            before = time.perf_counter()
+            failed = wait()
+            now = time.perf_counter()
+            if failed or now - before < 0.0005:  # (no desktop to wait for, as while it's locked)
+                time.sleep(0.004)
+                now = time.perf_counter()
+            if self._go.is_set() and self._heard:
+                self._heard, self.at = False, now
+                try:
+                    self.shown.emit()
+                except RuntimeError:  # the app is closing
+                    return
+
+
+class _Film(QWidget):
+    """Laid over what's scrolling while it moves, and gone a moment after: it slides what's been drawn already, and has only
+    the strip that comes into view drawn.
+
+    Qt can do that itself, but not where a pixel of the app isn't a whole number of the screen's (Windows at 125%): there it
+    draws the whole page again for each step, 10 to 20 ms with a new frame due every 4 (at 240 Hz). This also moves by the
+    screen's pixels, not the app's. What's under it isn't drawn meanwhile: it's opaque.
+
+    Over a picture (the art behind a side panel's list) only what's scrolled slides: the picture stays where it is behind it."""
+
+    LEAST = 240  # a smaller area is quick enough without it
+    TIE = 0.004  # what's halfway between two pixels goes to the lower one, as when the page is drawn
+    KEPT = 2.5  # how much is kept, of the area's height: turning back finds it drawn
+    PIECES = 4
+    BAND, RUN = 32, 48  # where it's solid is looked up for this many rows at a time, and counts from this many pixels across
+
+    def __init__(self, area):
+        super().__init__(area)
+        self.area, self.view = area, area.viewport()
+        self.ensurePolished()  # (the app's styles take the next one back when they're applied)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setGeometry(self.view.geometry())
+        self.ratio = self.devicePixelRatioF()
+        self.unit = whole_pixels(self.ratio)
+        spot = self.view.mapTo(self.window(), QPoint(0, 0))  # (it can start partway into a pixel of the screen)
+        self.into_x, self.into_y = (at * self.ratio - math.floor(at * self.ratio + 1e-6) for at in (spot.x(), spot.y()))
+        self.wide = math.ceil(self.view.width() * self.ratio + self.into_x - 1e-6)
+        self.high = math.ceil(self.view.height() * self.ratio + self.into_y - 1e-6)
+        # its first and last row can be there in part only: they're drawn, but not counted as drawn, so the next strip has them
+        self.whole_from = math.ceil(self.into_y - 1e-6)
+        self.whole_to = math.floor(self.view.height() * self.ratio + self.into_y + 1e-6)
+        self.room = -int(-self.high * self.KEPT // self.BAND) * self.BAND  # (whole bands: none goes over its end)
+        self.solid = {}  # band -> where it covers the picture behind it, as [(from, to)] across
+        self.ring = QPixmap(self.wide, self.room)  # (a row of what's scrolled is at its place modulo this height)
+        self.behind = self._behind()  # the picture it's over, or None for one plain colour
+        self.back = QColor(Qt.transparent) if self.behind is not None else self._plain
+        self.ring.fill(self.back)
+        self.top = self.bottom = 0  # which of its rows are drawn, in the screen's pixels
+        self.at = 0
+        self.last = area.verticalScrollBar().value()  # where the page stood when it was last drawn
+        self._page = area.widget() if isinstance(area, QScrollArea) else None
+        if self._page is not None:
+            self._page.installEventFilter(self)
+
+    def eventFilter(self, _watched, event):
+        """The page got longer or shorter while it moves: what's drawn of it isn't how it looks any more."""
+        if event.type() == QEvent.Type.Resize and event.size().height() != event.oldSize().height():
+            QTimer.singleShot(0, self, self.redraw)
+        return False
+
+    def redraw(self):
+        """Something on the page changed: draw all of it that's in view again."""
+        if self.isVisible() and self.geometry() == self.view.geometry():
+            value = self.area.verticalScrollBar().value()
+            self.solid.clear()
+            self.top = self.bottom = math.floor(value * self.ratio + 1e-6) + self.whole_from
+            at, self.at = self.at, None
+            self.show_at(value)
+            self.move_to(at / self.ratio)
+
+    @classmethod
+    def fits(cls, area):
+        """Whether an area is worth one: a large one, in a window that's on screen."""
+        view = area.viewport()
+        return (view.isVisible() and not isinstance(area, QPlainTextEdit) and view.width() >= cls.LEAST and view.height() >= cls.LEAST
+                and whole_pixels(area.devicePixelRatioF()) is not None)
+
+    def _behind(self):
+        """What's behind the area, as everything it's in draws it there: None if that's one plain colour (self._plain)."""
+        chain, widget = [], self.view
+        if not isinstance(self.area, QScrollArea):  # (a list or grid draws what's in it along with its background, which is clear)
+            widget = self.area
+        while widget is not None:
+            chain.append(widget)
+            widget = None if widget.isWindow() or getattr(widget, "covers", False) else widget.parentWidget()
+        image = QImage(self.wide, self.high, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(self.ratio)
+        image.fill(QColor("#000000"))
+        p = QPainter(image)
+        p.translate((self.into_x + self.TIE) / self.ratio, (self.into_y + self.TIE) / self.ratio)
+        for widget in reversed(chain):
+            spot = self.view.mapTo(widget, QPoint(0, 0)) if widget is not self.view else QPoint(0, 0)
+            widget.render(p, QPoint(0, 0), QRegion(QRect(spot, self.view.size())), QWidget.RenderFlag.DrawWindowBackground)
+        p.end()
+        image.setDevicePixelRatio(1)
+        self._plain = image.pixelColor(image.width() // 2, image.height() // 2)
+        inner = image.copy(1, 1, max(1, self.wide - 2), max(1, self.high - 2))  # (its edges can be there in part only)
+        plain = QImage(inner.size(), inner.format())
+        plain.fill(self._plain)
+        return None if inner == plain else QPixmap.fromImage(image)
+
+    def _covered(self):
+        """Whether something lies over part of the area (the switch over a character's kit)."""
+        widget = self.area
+        while not widget.isWindow() and widget.parentWidget() is not None:
+            parent, above = widget.parentWidget(), False
+            place = QRect(self.view.mapTo(parent, QPoint(0, 0)), self.view.size())
+            for other in parent.children():  # (in the order they're drawn)
+                if other is widget:
+                    above = True
+                elif above and isinstance(other, QWidget) and other.isVisible() and not other.isWindow() and other.geometry().intersects(place):
+                    return True
+            widget = parent
+        return False
+
+    def start_at(self, value):
+        """Begin with what's on screen, the area standing at value."""
+        if self.behind is not None or self._covered():  # (what's on screen has the picture in it, or what floats over the page)
+            self.show_at(value)
+            return
+        store = self.window().backingStore()
+        screen = store.paintDevice() if store is not None else None
+        if not isinstance(screen, QImage) or screen.devicePixelRatio() != self.ratio:
+            self.show_at(value)
+            return
+        spot = self.view.mapTo(self.window(), QPoint(0, 0))
+        x, y = (math.floor(at * self.ratio + 1e-6) for at in (spot.x(), spot.y()))
+        top = math.floor(value * self.ratio + 1e-6)
+        picture = screen.copy(x, y, self.wide, self.high)
+        picture.setDevicePixelRatio(1)
+        p = QPainter(self.ring)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        at = top % self.room
+        p.drawImage(0, at, picture)
+        if at + self.high > self.room:
+            p.drawImage(0, at - self.room, picture)
+        p.end()
+        self.top, self.bottom = top + self.whole_from, top + self.whole_to
+
+    def show_at(self, value):
+        """The area stands at a value: have what's new there drawn."""
+        top = math.floor(value * self.ratio + 1e-6)
+        first, last = top + self.whole_from, top + self.whole_to
+        if first >= self.bottom or last <= self.top:  # (nothing of it yet)
+            self.top = self.bottom = first
+            self._draw(value, top, top + self.high)
+            self.top, self.bottom = first, last
+        elif last > self.bottom:
+            self._draw(value, self.bottom, top + self.high)
+            self.bottom = last
+            self.top = max(self.top, self.bottom + 2 - self.room)
+        elif first < self.top:
+            self._draw(value, top, self.top)
+            self.top = first
+            self.bottom = min(self.bottom, self.top - 2 + self.room)
+
+    def _draw(self, value, start, end):
+        """Rows start to end, all of them in view with the area standing at value."""
+        lower = value * self.ratio + self.into_y - start  # where the area's top edge comes in the strip
+        first = max(0, math.floor(-lower / self.ratio))
+        last = min(self.view.height(), math.ceil((end - start - lower) / self.ratio))
+        strip = QPixmap(self.wide, end - start)
+        strip.setDevicePixelRatio(self.ratio)
+        strip.fill(self.back)
+        p = QPainter(strip)
+        p.translate((self.into_x + self.TIE) / self.ratio, first + (lower + self.TIE) / self.ratio)
+        self.view.render(p, QPoint(0, 0), QRegion(0, first, self.view.width(), last - first), QWidget.RenderFlag.DrawChildren)
+        p.end()
+        strip.setDevicePixelRatio(1)
+        p = QPainter(self.ring)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        at = start % self.room
+        p.drawPixmap(0, at, strip)
+        if at + end - start > self.room:  # (over the end: the rest goes to the beginning)
+            p.drawPixmap(0, at - self.room, strip)
+        p.end()
+
+    def move_to(self, at):
+        """at: in the app's pixels, between two as well."""
+        row = max(self.top - self.whole_from, min(self.bottom - self.whole_to, round(at * self.ratio)))
+        if row != self.at:
+            self.at = row
+            self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        if self.behind is not None:
+            self._paint_over(p)
+            p.end()
+            return
+        start = self.at % self.room
+        part = min(self.high, self.room - start)
+        k = self.ratio
+        x, y = -self.into_x / k, -self.into_y / k
+        p.drawPixmap(QRectF(x, y, self.wide / k, part / k), self.ring, QRectF(0, start, self.wide, part))
+        if part < self.high:
+            p.drawPixmap(QRectF(x, y + part / k, self.wide / k, (self.high - part) / k), self.ring, QRectF(0, 0, self.wide, self.high - part))
+        p.end()
+
+    def _paint_over(self, p):
+        """What's scrolled, over the picture that stays. Where it's solid it's only copied: mixing the two takes much longer,
+        and most of a page is cards."""
+        k, x, y = self.ratio, -self.into_x / self.ratio, -self.into_y / self.ratio
+
+        def piece(pm, left, wide, high, to, come_from):
+            p.drawPixmap(QRectF(x + left / k, y + to / k, wide / k, high / k), pm, QRectF(left, come_from, wide, high))
+
+        row, end = self.at, self.at + self.high
+        while row < end:
+            band = row // self.BAND
+            runs, last = self._solid(band), band + 1
+            while last * self.BAND < end and last * self.BAND % self.room and self._solid(last) == runs:  # (more of the same)
+                last += 1
+            high, to, come_from = min(end, last * self.BAND) - row, row - self.at, row % self.room
+            left = 0
+            for start, stop in (*runs, (self.wide, self.wide)):
+                if start > left:
+                    p.setCompositionMode(QPainter.CompositionMode_Source)
+                    piece(self.behind, left, start - left, high, to, to)
+                    p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                    piece(self.ring, left, start - left, high, to, come_from)
+                if stop > start:
+                    p.setCompositionMode(QPainter.CompositionMode_Source)
+                    piece(self.ring, start, stop - start, high, to, come_from)
+                left = stop
+            row += high
+
+    def _solid(self, band):
+        """Where across nothing of what's behind shows through these rows (known once all of them are drawn)."""
+        if band in self.solid:
+            return self.solid[band]
+        first = band * self.BAND
+        if first < self.top or first + self.BAND > self.bottom:
+            return ()
+        rows = self.ring.copy(0, first % self.room, self.wide, self.BAND).toImage().convertToFormat(QImage.Format_Alpha8)
+        bits, line = bytes(rows.constBits()), rows.bytesPerLine()
+        every = int.from_bytes(bits[:self.wide], "little")
+        for n in range(1, self.BAND):  # (255 in every row is all that's left as 255)
+            every &= int.from_bytes(bits[n * line:n * line + self.wide], "little")
+        found = tuple(m.span() for m in re.finditer(rb"\xff{%d,}" % self.RUN, every.to_bytes(self.wide, "little")))
+        self.solid[band] = found = found if len(found) <= self.PIECES else ()  # (many small pieces take longer than mixing it all)
+        return found
+
+
+def whole_pixels(ratio):
+    """The fewest pixels of the app that are a whole number of the screen's (4 at 125%), or None."""
+    return next((n for n in range(1, 21) if abs(n * ratio - round(n * ratio)) < 1e-6), None)
+
+
+class _Glide:
+    """A scrollbar on its way somewhere."""
+
+    def __init__(self, bar):
+        self.bar = bar
+        self.shown = bar.value()  # what it was last set to (anything else: something else moved it)
+        self.at, self.speed = float(self.shown), 0.0
+        self.target = self.aim = self.shown  # (aim: before it's rounded, or a touchpad's small moves would come to nothing)
+        self.film = None
+
+
+class SmoothScroller(QObject):
+    """App-wide smooth scrolling: the mouse wheel, Page Up / Down, a click beside a scrollbar's handle and jumps to a place
+    (glide_to) all glide there instead of jumping. One of the app's AppEvents.
+
+    It moves as often as the screen refreshes, and by a spring that keeps its speed: turning the wheel again on the way
+    carries on from there, where an animation started over would stop and start each time.
+
+    When an area is already at its end, the wheel event is left alone so it scrolls the area around it, as normal.
+    """
+
+    WANTS = (QEvent.Type.Show, QEvent.Type.Wheel)
+    LINE_PX = 40  # per line of the wheel's setting in Windows (3 lines a notch, unless it's been changed)
+    STIFFNESS = 22  # how quickly it gets there: most of the way in a tenth of a second
+    REST_MS = 140  # how long a film stays when it's there: the next turn of the wheel goes on with it
+    current = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        SmoothScroller.current = self
+        self._glides = {}  # scrollbar -> its _Glide
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._step)
+        self._time = 0.0
+        self._moving = False
+        self._refresh = _Refresh(self)
+        self._refresh.shown.connect(self._shown)
+        self._films = {}  # scrollbar -> the _Film over its area, while it moves and a moment longer
+        self._rest = QTimer(self, singleShot=True, interval=self.REST_MS)
+        self._rest.timeout.connect(self._lift)
+
+    # ----- what starts it -----
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.Show and isinstance(obj, QAbstractScrollArea):
-            self._reserve_scrollbar(obj)
+        if event.type() == QEvent.Type.Show:
+            if isinstance(obj, QAbstractScrollArea):
+                self._reserve_scrollbar(obj)
+                for bar in (obj.verticalScrollBar(), obj.horizontalScrollBar()):
+                    self._watch(bar)
             return False
-        if event.type() != QEvent.Type.Wheel or event.modifiers() & Qt.ControlModifier:
+        if event.modifiers() & Qt.ControlModifier:
             return False
-        from PySide6.QtWidgets import QAbstractSpinBox, QComboBox
-
-        value_box = isinstance(obj, QAbstractSpinBox) or (isinstance(obj, QComboBox) and not obj.view().isVisible())
-        if value_box:
+        if isinstance(obj, QScrollBar):
+            return self._turn(obj, event)
+        area = obj.parent()
+        if isinstance(obj, QAbstractSpinBox) or (isinstance(obj, QComboBox) and not obj.view().isVisible()):
             # the wheel over a dropdown or number box scrolls the page instead of changing its value
-            area = obj.parent()
             while area is not None and not isinstance(area, QAbstractScrollArea):
                 area = area.parent()
             if area is not None:
                 self._scroll(area, event)
             return True
-        area = obj.parent() if obj.parent() is not None else None
         if not isinstance(area, QAbstractScrollArea) or area.viewport() is not obj:
-            return False
-        if area.property("paged"):  # scrolls a page at a time itself (Home)
             return False
         return self._scroll(area, event)
 
@@ -99,49 +456,241 @@ class SmoothScroller(QObject):
         bar.rangeChanged.connect(idle)
         idle(bar.minimum(), bar.maximum())
 
+    def _watch(self, bar):
+        """Have the scrollbar's own steps (its keys, and clicks beside its handle) glide too."""
+        if bar.property("glides"):
+            return
+        bar.setProperty("glides", True)
+
+        def dragged(value):
+            film = self._films.get(bar)
+            if film is not None and bar.isSliderDown() and shiboken6.isValid(film) and film.geometry() == film.view.geometry():
+                film.last = value
+                film.show_at(value)
+                film.move_to(value)
+                self._rest.start()
+
+        bar.valueChanged.connect(dragged)
+
+        def stepped(action):
+            if action == QAbstractSlider.SliderMove.value and bar.isSliderDown():  # dragged: it follows the mouse
+                self._glides.pop(bar, None)
+                self._film(bar)
+                self._rest.start()
+                return
+            if action in (QAbstractSlider.SliderNoAction.value, QAbstractSlider.SliderMove.value):
+                return
+            wanted, now = bar.sliderPosition(), bar.value()
+            if wanted == now:
+                return
+            bar.setSliderPosition(now)
+            ends = action in (QAbstractSlider.SliderToMinimum.value, QAbstractSlider.SliderToMaximum.value)
+            self.glide(bar, wanted if ends else self._heading(bar) + wanted - now)
+
+        bar.actionTriggered.connect(stepped)
+
     def _scroll(self, area, event):
         delta = event.angleDelta()
         vertical = abs(delta.y()) >= abs(delta.x())
-        bar = area.verticalScrollBar() if vertical else area.horizontalScrollBar()
-        steps = (delta.y() if vertical else delta.x()) / 120
-        if not steps or bar.maximum() <= bar.minimum():
-            return False
         if isinstance(area, QAbstractItemView):  # pixel scrolling, or each notch jumps a whole row
             if vertical:
                 area.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
             else:
                 area.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
-        running = self._animations.get(bar)
-        active = bool(running) and running[0].state() == QAbstractAnimation.Running
-        start_target = running[1] if active else bar.value()
-        target = max(bar.minimum(), min(bar.maximum(), round(start_target - steps * self.STEP_PX)))
-        if abs(target - bar.value()) <= 1 and not active:
-            return False  # already at the end: let the outer area scroll instead (a finished glide doesn't count)
-        if running:
-            anim = running[0]
-        else:
-            anim = QPropertyAnimation(bar, b"value", self)
-            bar.destroyed.connect(lambda *_: self._animations.pop(bar, None))
-        anim.stop()
-        anim.setDuration(self.DURATION_MS)
-        anim.setEasingCurve(QEasingCurve.OutCubic)
-        anim.setStartValue(bar.value())
-        anim.setEndValue(target)
-        anim.start()
-        self._animations[bar] = (anim, target)
+        return self._turn(area.verticalScrollBar() if vertical else area.horizontalScrollBar(), event)
+
+    def _turn(self, bar, event):
+        """The wheel turned over what a scrollbar moves; returns whether it can move that way."""
+        delta = event.angleDelta()
+        notches = (delta.y() if abs(delta.y()) >= abs(delta.x()) else delta.x()) / 120
+        if not notches or bar.maximum() <= bar.minimum():
+            return False
+        lines = min(20, max(1, QApplication.wheelScrollLines()))
+        area = bar.parent()
+        while area is not None and not isinstance(area, QAbstractScrollArea):
+            area = area.parent()
+        line = 1 if isinstance(area, QPlainTextEdit) else self.LINE_PX  # (a text box's scrollbar counts lines, not pixels)
+        return self.glide(bar, self._heading(bar) - notches * lines * line)
+
+    # ----- the movement -----
+    def _heading(self, bar):
+        """Where it is, or is on its way to."""
+        moving = self._glides.get(bar)
+        return moving.aim if moving is not None and bar.value() == moving.shown else bar.value()
+
+    def glide(self, bar, target, changed=False):
+        """Move a scrollbar there; returns False if it's there already. changed: what's on the page isn't what's on screen."""
+        target = max(bar.minimum(), min(bar.maximum(), target))
+        moving = self._glides.get(bar)
+        if moving is None or bar.value() != moving.shown:
+            if abs(target - bar.value()) < 1:
+                return False
+            moving = self._glides[bar] = _Glide(bar)
+            moving.film = self._film(bar, changed)
+        moving.aim = target
+        if moving.film is not None and bar.minimum() < target < bar.maximum():  # it stops where the page's pixels are the screen's
+            unit = moving.film.unit
+            target = max(bar.minimum(), min(bar.maximum(), round(target / unit) * unit))
+        moving.target = target
+        if self._refresh.works:
+            if not self._moving:
+                self._moving = True
+                self._time = time.perf_counter()
+                self._refresh.start()
+        elif not self._timer.isActive():
+            screen = bar.screen()
+            self._timer.setInterval(max(4, int(1000 / max(60, screen.refreshRate() if screen else 60))))
+            self._time = time.perf_counter()
+            self._timer.start()
         return True
+
+    def _shown(self):
+        if self._moving:
+            self._step(self._refresh.at)
+        self._refresh.heard()
+
+    def _film(self, bar, changed=False):
+        """A film over what a vertical scrollbar moves, or None where it goes without."""
+        area = bar.parent()
+        while area is not None and not isinstance(area, QAbstractScrollArea):
+            area = area.parent()
+        old = self._films.get(bar)
+        if old is not None:
+            if (not changed and shiboken6.isValid(old) and old.isVisible() and old.geometry() == old.view.geometry()
+                    and old.last == bar.value()):
+                return old
+            self._drop(bar)
+        if area is None or bar is not area.verticalScrollBar() or not _Film.fits(area):
+            return None
+        film = self._films[bar] = _Film(area)
+        (film.show_at if changed else film.start_at)(bar.value())
+        film.move_to(bar.value())
+        film.last = bar.value()
+        film.show()
+        film.setAttribute(Qt.WA_OpaquePaintEvent)
+        film.raise_()
+        return film
+
+    def _drop(self, bar):
+        film = self._films.pop(bar, None)
+        if film is not None and shiboken6.isValid(film):
+            film.hide()
+            film.deleteLater()
+
+    def _lift(self):
+        """Nothing has moved for a moment: what's under the films is drawn again."""
+        for bar in [b for b in self._films if b not in self._glides]:
+            self._drop(bar)
+
+    def _step(self, now=None):
+        now = now or time.perf_counter()
+
+        passed, self._time = max(0.0, min(0.05, now - self._time)), now
+        k = self.STIFFNESS
+        fade = math.exp(-k * passed)
+        for bar, g in list(self._glides.items()):
+            if not shiboken6.isValid(bar) or bar.value() != g.shown:  # gone, or moved by something else: that wins
+                del self._glides[bar]
+                self._drop(bar)
+                continue
+            g.target = max(bar.minimum(), min(bar.maximum(), g.target))  # (what it scrolls may have changed)
+            away = g.at - g.target
+            pull = g.speed + k * away
+            g.at = g.target + (away + pull * passed) * fade
+            g.speed = (g.speed - k * pull * passed) * fade
+            there = abs(g.at - g.target) < 0.5 and abs(g.speed) < 20
+            film = g.film if g.film is not None and shiboken6.isValid(g.film) and g.film.isVisible() else None
+            if film is not None and film.geometry() != film.view.geometry():  # (the window's size changed)
+                self._drop(bar)
+                film = g.film = None
+            if there:
+                g.at = g.target
+                del self._glides[bar]
+                self._rest.start()
+            if film is None:
+                g.shown = round(g.at)
+            else:  # the page itself goes in steps of whole pixels, a little ahead
+                unit, down = film.unit, g.at > bar.value()
+                ahead = (math.ceil if down else math.floor)(g.at / unit) * unit
+                g.shown = max(bar.minimum(), min(bar.maximum(), int(g.target) if there else ahead))
+            if bar.value() != g.shown:
+                bar.setValue(g.shown)
+                g.shown = bar.value()
+            if film is not None:
+                film.last = g.shown
+                film.show_at(g.shown)
+                film.move_to(g.at)
+        if not self._glides:
+            self._timer.stop()
+            self._refresh.stop()
+            self._moving = False
+
+
+def scrolling():
+    """Whether something is being scrolled just now: what can wait, waits."""
+    current = SmoothScroller.current
+    return current is not None and bool(current._glides or current._films)
+
+
+class _LastInput(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def idle_seconds():
+    """How long the mouse and keyboard have been left alone (what makes the window wait for a moment is done then)."""
+    try:
+        last = _LastInput(ctypes.sizeof(_LastInput))
+        ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last))
+        return ((ctypes.windll.kernel32.GetTickCount() - last.dwTime) & 0xFFFFFFFF) / 1000
+    except (AttributeError, OSError):  # (not on Windows)
+        return 0
+
+
+def lay_out_unseen(widget, width, height=None):
+    """Have a hidden widget styled and arranged at this size, so that showing it is quick. (Qt leaves both until it's shown,
+    unless it's asked to draw it: a single pixel will do.)"""
+    if height is None:
+        height = widget.heightForWidth(width) if widget.hasHeightForWidth() else widget.sizeHint().height()
+    # Qt counts it as shown meanwhile: still in its layout, it would take its room from what's in view beside it
+    around = widget.parentWidget().layout() if widget.parentWidget() is not None else None
+    place = around.indexOf(widget) if isinstance(around, QBoxLayout) else -1
+    if place >= 0:
+        stretch = around.stretch(place)
+        around.removeWidget(widget)
+    try:
+        widget.resize(width, max(1, height))
+        widget.render(QPixmap(1, 1), QPoint(), QRegion(0, 0, 1, 1))
+    finally:
+        if place >= 0:
+            around.insertWidget(place, widget, stretch)
+
+
+def page_changed(widget):
+    """Something on a page looks different now (words that fade): shown at once also where the page is just being scrolled."""
+    current = SmoothScroller.current
+    for film in list(current._films.values()) if current is not None else ():
+        if shiboken6.isValid(film) and film.view.isAncestorOf(widget):
+            film.redraw()
+
+
+def glide_to(bar, value):
+    """Scroll there smoothly."""
+    if SmoothScroller.current is None or not bar.isVisible():
+        bar.setValue(value)
+    else:
+        SmoothScroller.current.glide(bar, value, changed=True)
 
 
 class SelectableText(QObject):
     """App-wide: any label with text can be highlighted and copied (links keep working). Labels that are
     clicked themselves (rows, chips, tiles) are left alone, so clicking them still works.
-    Install once with app.installEventFilter(SelectableText(app))."""
+    One of the app's AppEvents. (Not left until the mouse is on a label: selectable text is drawn a pixel higher or lower, so
+    it would jump.)"""
+
+    WANTS = (QEvent.Type.Polish, QEvent.Type.Show)  # (also on Show: many labels get their text after they're made)
 
     def eventFilter(self, obj, event):
-        # (also on Show: many labels get their text after they're made)
-        if event.type() in (QEvent.Type.Polish, QEvent.Type.Show) and isinstance(obj, QLabel) and obj.text():
-            from PySide6.QtWidgets import QAbstractButton
-
+        if isinstance(obj, QLabel) and obj.text():
             if (obj.testAttribute(Qt.WA_TransparentForMouseEvents)
                     or "mousePressEvent" in vars(obj)  # given its own click (Home's showcase name)
                     or type(obj).mousePressEvent is not QLabel.mousePressEvent
@@ -233,6 +782,7 @@ class EvenGrid(QListWidget):
             self.setGridSize(size)
         super().resizeEvent(event)
 
+
 # Prydwen's site palette (prydwen.gg): charcoal page, darker sidebar/top bar, square corners and
 # their brand blue for active items and primary buttons.
 ACCENT = "#009eec"
@@ -244,26 +794,15 @@ PANEL_BORDER = "#373a43"
 BUTTON_BG = "#2c2d33"
 MUTED = "rgba(255,255,255,0.55)"
 
-# Prydwen's card backgrounds: top color -> bottom color (reached at 53% of the height)
-RARITY_COLORS = {
-    5: ("#885550", "#c9a36a"),
-    4: ("#343659", "#8a5fcc"),
-    3: ("#2f3f5a", "#4f86b8"),
-    2: ("#2f4a40", "#4d8a6c"),
-    1: ("#3c3f47", "#6b707a"),
-}
-
 STYLESHEET = f"""
-QWidget {{ background: transparent; color: #ffffff; font-family: 'Segoe UI'; font-size: 10pt; }}
+QWidget {{ background: transparent; color: #ffffff; font-family: '{theme.FONT}', '{theme.STANDARD_FONT}'; font-size: 10pt; }}
 QMainWindow, #Root {{ background: {PAGE_BG}; }}
 #NavPanel {{ background: {BAR_BG}; border-right: 1px solid {BAR_BORDER}; }}
 #NavPanel QPushButton {{ background: transparent; border: none; border-radius: 0; padding: 10px 14px; text-align: left;
                          font-size: 11.5pt; color: rgba(255,255,255,0.75); }}
 #NavPanel QPushButton:hover {{ color: #ffffff; background: rgba(255,255,255,0.03); }}
 #NavPanel QPushButton:checked {{ color: {ACCENT}; font-weight: 600; }}
-#NavSection {{ color: {MUTED}; font-size: 8.5pt; letter-spacing: 0.5px; padding: 14px 14px 4px 14px; }}
 #Header {{ background: {BAR_BG}; border-bottom: 1px solid {BAR_BORDER}; }}
-#Title {{ font-size: 19pt; font-weight: 800; color: #ffffff; }}
 #NavToggle {{ border: none; font-size: 15pt; padding: 2px 8px; border-radius: 0; }}
 #NavToggle:hover {{ background: rgba(255,255,255,0.06); }}
 #Chip {{ background: {BUTTON_BG}; border: 1px solid {BAR_BORDER}; border-radius: 3px; }}
@@ -273,181 +812,17 @@ QMainWindow, #Root {{ background: {PAGE_BG}; }}
 #HeaderHint {{ color: {MUTED}; font-size: 9pt; }}
 #Footer {{ background: {BAR_BG}; border-top: 1px solid {BAR_BORDER}; color: {MUTED}; font-size: 9pt; }}
 #Footer QLabel {{ color: {MUTED}; font-size: 9pt; }}
-#Card {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; border-radius: 0; }}
-#CharName {{ font-size: 22pt; font-weight: 700; color: #ffffff; }}
-#CharTitle {{ color: #e5e7ec; font-size: 10.5pt; }}
-#FieldLabel {{ color: #8c909b; font-size: 8pt; font-weight: 900; }}
-#Dps {{ background: transparent; font-size: 20pt; font-weight: 700; color: {ACCENT}; border: none; text-align: left; padding: 0; }}
-#Dps:disabled {{ color: #6f7685; }}
-#Dps[empty="true"] {{ font-size: 12pt; font-weight: 600; color: {MUTED}; }}
-#Selector {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; border-radius: 0; }}
-#ElementBoard {{ border: 1px solid {PANEL_BORDER}; border-radius: 0;
-                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(28,29,34,0.72), stop:1 rgba(20,21,25,0.96)); }}
-#ElementColumn {{ background: transparent; border: none; }}
-#ElementColumn[alt="true"] {{ background: rgba(255,255,255,0.035); }}
-#ColumnName {{ font-size: 10pt; font-weight: 800; }}
-#RowName {{ font-size: 9.5pt; color: #ffffff; }}
-#RowDps {{ font-size: 8pt; font-weight: 600; color: rgba(255,255,255,0.55); }}
-#GearIcon {{ background: rgba(12,13,16,0.6); border: 1px solid {PANEL_BORDER}; color: {MUTED}; font-size: 8pt; }}
-#ElementColumn QScrollArea, #ElementColumn QScrollArea > QWidget > QWidget {{ background: transparent; }}
-#ElementColumn #AddRow {{ padding: 4px 6px; font-size: 9pt; }}
-#ElementColumn #AddRow {{ background: transparent; border: none; }}
-#LinkBtn {{ text-align: left; padding: 6px 12px; }}
-#NavPanel QPushButton#NavLinks {{ color: {MUTED}; font-size: 8.5pt; padding: 8px 14px 4px 14px; letter-spacing: 0.5px; }}
-#NavPanel QPushButton#NavLinks:hover {{ color: {ACCENT}; }}
-#NavPanel QPushButton#NavLink {{ font-size: 9.5pt; padding: 6px 14px 6px 22px; color: rgba(255,255,255,0.7); }}
 /* the loading screen */
 #LoadingPanel {{ background: {BAR_BG}; border: 1px solid {PANEL_BORDER}; border-radius: 10px; }}
 #LoadingTitle {{ font-size: 18pt; font-weight: 800; color: #ffffff; }}
 #LoadingNote {{ color: {MUTED}; font-size: 9pt; }}
 QProgressBar#LoadingBar {{ background: rgba(255,255,255,0.08); border: none; border-radius: 3px; }}
 QProgressBar#LoadingBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
-/* Home */
-#HomePanel {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; }}
-#ShowKicker {{ font-size: 8pt; font-weight: 800; letter-spacing: 0.5px; background: transparent; }}
-#ShowName {{ font-size: 28pt; font-weight: 800; color: #ffffff; background: transparent; }}
-#ShowSub {{ font-size: 9pt; color: {MUTED}; background: transparent; }}
-#ShowDps {{ font-size: 32pt; font-weight: 400; color: #ffffff; background: transparent; }}
-#ShowDpsUnit {{ font-size: 10pt; font-weight: 700; color: {ACCENT}; background: transparent; padding-bottom: 8px; }}
-QPushButton#ShowLink {{ background: transparent; border: none; color: {ACCENT}; font-weight: 700; font-size: 9pt; padding: 0; }}
-QPushButton#ShowLink:hover {{ color: #ffffff; }}
-#HomeCard {{ background: rgba(28,29,35,0.95); border: 1px solid #30323c; border-radius: 10px; }}
-#HomeGlyph {{ color: {ACCENT}; font-size: 11pt; }}
-#HomeTitle {{ font-size: 10.5pt; font-weight: 700; color: #ffffff; }}
-#HomeSub {{ color: {MUTED}; font-size: 8.5pt; }}
-#HomeNote {{ color: {MUTED}; font-size: 8pt; }}
-QPushButton#HomeItem, QFrame#HomeItem {{ background: rgba(12,13,16,0.45); border: 1px solid #30323c; border-radius: 6px;
-                                        text-align: left; padding: 0; }}
-QPushButton#HomeItem:hover {{ border-color: {ACCENT}; background: rgba(0,158,236,0.08); }}
-#HomeItemTitle {{ font-size: 9.5pt; font-weight: 700; color: #ffffff; }}
-#HomeItemSub {{ font-size: 8pt; color: {MUTED}; }}
-#RankCircle {{ background: rgba(0,158,236,0.18); color: {ACCENT}; border-radius: 11px; font-weight: 800; font-size: 8.5pt; }}
-#Pill {{ border-radius: 4px; padding: 1px 7px; font-size: 7.5pt; font-weight: 700; }}
-#Pill[kind="accent"] {{ background: rgba(0,158,236,0.16); color: #6cc6f5; }}
-#Pill[kind="solid"] {{ background: {ACCENT}; color: #ffffff; padding: 2px 7px; }}
-#Pill[kind="green"] {{ background: rgba(61,220,132,0.16); color: #3ddc84; }}
-#Pill[kind="orange"] {{ background: rgba(245,161,66,0.18); color: #f5a142; }}
-#Pill[kind="muted"] {{ background: rgba(255,255,255,0.07); color: rgba(255,255,255,0.78); }}
-QPushButton#PillButton {{ background: rgba(0,158,236,0.16); color: #6cc6f5; border: none; border-radius: 4px; padding: 2px 8px;
-                         font-size: 8pt; font-weight: 700; }}
-QPushButton#PillButton:hover {{ background: rgba(0,158,236,0.3); }}
-QComboBox#SmallCombo {{ padding: 2px 8px; font-size: 8.5pt; }}
-QToolButton#ShowDot {{ background: rgba(12,13,16,0.6); border: 1px solid {PANEL_BORDER}; border-radius: 11px; }}
-QToolButton#ShowDot:hover {{ border-color: {ACCENT}; }}
-QToolButton#ShowDot[active="true"] {{ border: 2px solid {ACCENT}; background: rgba(0,158,236,0.2); }}
-QPushButton#SupportRow, QPushButton#TimerRow {{ background: transparent; border: 1px solid transparent; border-radius: 0;
-                                               text-align: left; padding: 0; }}
-QPushButton#SupportRow:hover, QPushButton#TimerRow:hover {{ background: rgba(0,158,236,0.12); border-color: {ACCENT}; }}
-QPushButton#TimerRow {{ background: rgba(12,13,16,0.4); border-color: {PANEL_BORDER}; }}
-QPushButton#SupportCard {{ background: rgba(12,13,16,0.45); border: 1px solid {PANEL_BORDER}; border-radius: 0; padding: 0; }}
-QPushButton#SupportCard:hover {{ border-color: {ACCENT}; background: rgba(0,158,236,0.12); }}
-#SupportName {{ font-size: 8.5pt; font-weight: 600; color: #ffffff; }}
-#SupportTeams {{ font-size: 8pt; font-weight: 700; }}
-#SupportRank {{ color: {MUTED}; font-weight: 800; font-size: 10pt; min-width: 14px; }}
-#TimerValue {{ color: #ffffff; font-weight: 800; font-size: 11.5pt; }}
-#TimerValue[soon="true"] {{ color: #f5a142; }}
-#BannerTimer {{ color: {ACCENT}; font-weight: 700; font-size: 9pt; }}
-#BannerTitle {{ font-size: 10.5pt; }}
-QPushButton#CarouselArrow {{ font-size: 13pt; padding: 0 9px 3px 9px; border-radius: 4px; }}
-#TodoHomeRow {{ background: rgba(12,13,16,0.4); border: 1px solid {PANEL_BORDER}; }}
-#DomainOpen {{ color: #3ddc84; font-weight: 700; font-size: 8.5pt; }}
-/* To Do List */
-#TodoCard {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; }}
-#TodoName {{ font-size: 13pt; font-weight: 700; }}
-#TodoRank {{ color: {ACCENT}; font-size: 13pt; font-weight: 800; min-width: 26px; }}
-#MatCount {{ font-size: 8pt; font-weight: 700; color: #e5e7ec; }}
-#MatDone {{ font-size: 9pt; font-weight: 800; color: #3ddc84; }}
-#MatCountTopDone {{ font-size: 9pt; font-weight: 900; color: #3ddc84; background: rgba(8,8,10,0.85); padding: 0; }}
-/* the To Do List's inventory popup (the usual popup; amounts in the build popup's style) */
-#InventoryName {{ font-size: 9pt; color: #d6d9df; }}
-QSpinBox#InventoryBox {{ background: rgba(0,0,0,0.28); color: #ffffff; border: 1px solid {BAR_BORDER}; border-radius: 3px;
-                        padding: 3px 2px; font-size: 12pt; font-weight: 700; selection-background-color: rgba(0,158,236,0.45); }}
-QSpinBox#InventoryBox:hover, QSpinBox#InventoryBox:focus {{ border-color: {ACCENT}; }}
-QSpinBox#InventoryBox::up-button, QSpinBox#InventoryBox::down-button {{ width: 0; border: none; }}
-QSpinBox#InventoryBox::up-arrow, QSpinBox#InventoryBox::down-arrow {{ image: none; width: 0; }}
-QSpinBox#InventoryBox QLineEdit {{ color: #ffffff; background: transparent; border: none; padding: 0;
-                                  font-size: 12pt; font-weight: 700; selection-background-color: rgba(0,158,236,0.45); }}
-#MatCountTop {{ font-size: 8.5pt; font-weight: 700; color: #ffffff; background: rgba(8,8,10,0.85); padding: 1px 0; }}
-#NoteText {{ color: #d6d9df; font-size: 10pt; }}
-QPushButton#NotePicture {{ background: transparent; border: 1px solid transparent; padding: 0; }}
-QPushButton#NotePicture:hover {{ border-color: #e05561; }}
-#CraftBadge {{ font-size: 7.5pt; font-weight: 800; color: #ffffff; background: rgba(8,8,10,0.78); padding: 0 3px;
-               border-top-right-radius: 4px; /* fixed */ }}
-#TodoCard #TodoName {{ font-size: 13pt; font-weight: 800; color: #ffffff; background: transparent; /* fixed */ }}
-#TodoBand #TodoRank {{ color: #ffffff; background: transparent; font-size: 11pt; /* fixed */ }}
-#GoalHeading {{ color: #d6d9df; font-size: 9.5pt; font-weight: 800; padding-top: 4px; }}
-#GoalValue {{ color: #ffffff; font-size: 10pt; font-weight: 700; }}
-#GoalValue[boosted="true"] {{ color: #6cc6f5; }}
-#GoalArrow {{ color: #8c909b; font-size: 10pt; }}
-#GoalWhat {{ color: #8c909b; font-size: 9pt; }}
-#DomainRow {{ background: rgba(12,13,16,0.4); border: 1px solid {PANEL_BORDER}; }}
-#DomainRow[needed="true"] {{ border-color: #3ddc84; background: rgba(61,220,132,0.08); }}
-/* End Game */
-#EndGameHeader, #EndGameCard {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; }}
-#EndGameHeader[live="true"] {{ border: 1px solid #3ddc84; background: rgba(61,220,132,0.07); }}
-#EndGameTitle {{ font-size: 18pt; font-weight: 800; }}
-#StygianName {{ font-size: 12pt; font-weight: 700; }}
-#StygianStats {{ background: rgba(12,13,16,0.6); border: 1px solid {PANEL_BORDER}; }}
-#StygianStat {{ color: #ffffff; font-size: 15pt; font-weight: 800; }}
-#StygianLevel {{ color: #8c909b; font-size: 10pt; font-weight: 800; }}
-#HalfDivider {{ background: {PANEL_BORDER}; border: none; }}
-#EndGameHeading {{ color: #8c909b; font-size: 8pt; font-weight: 900; }}
-#EndGameMuted {{ color: {MUTED}; font-size: 9pt; }}
-#EndGameText {{ color: #e5e7ec; font-size: 9.5pt; }}
-#LiveTag {{ background: rgba(61,220,132,0.16); color: #3ddc84; border: 1px solid #3ddc84; font-weight: 800;
-            font-size: 8pt; padding: 1px 8px; }}
-#TestTag {{ background: rgba(245,166,35,0.14); color: #f5a623; border: 1px solid #f5a623; font-weight: 800;
-            font-size: 8pt; padding: 1px 8px; }}
-QPushButton#EntryRow {{ background: rgba(12,13,16,0.4); border: 1px solid {PANEL_BORDER}; border-radius: 0; text-align: left; }}
-QPushButton#EntryRow:hover {{ border-color: {ACCENT}; }}
-QPushButton#EntryRow[live="true"] {{ border-color: #3ddc84; background: rgba(61,220,132,0.08); }}
-QPushButton#EntryRow[current="true"] {{ background: rgba(0,158,236,0.15); }}
-#MonsterIcon {{ background: rgba(12,13,16,0.6); border: 1px solid {PANEL_BORDER}; }}
-QPushButton#ModeCycle {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; padding: 8px 14px;
-                        color: {ACCENT}; font-weight: 700; }}
-QPushButton#ModeCycle:hover {{ border-color: {ACCENT}; }}
-/* Tier List Maker */
-#TierCell {{ background: rgba(0,0,0,0.28); }}
-#TierListRow {{ background: rgba(28,29,34,0.92); border: 1px solid {PANEL_BORDER}; }}
-#TierListRow:hover {{ border-color: {ACCENT}; }}
-QPushButton#DeleteRun {{ color: #f75058; }}
-QPushButton#DeleteRun:hover {{ border-color: #f75058; background: rgba(247,80,88,0.12); }}
-#TierPool {{ background: rgba(0,0,0,0.18); border: 1px solid {PANEL_BORDER}; }}
-#TiersBox {{ background: {PANEL_BORDER}; }}
-QLineEdit#TierTitle {{ font-size: 16pt; font-weight: 700; background: transparent; border: 1px solid transparent; }}
-QLineEdit#TierTitle:hover, QLineEdit#TierTitle:focus {{ border-color: {PANEL_BORDER}; }}
-QToolButton#TierArrow {{ background: transparent; border: none; color: rgba(255,255,255,0.6); font-size: 11pt; padding: 0 4px; }}
-QToolButton#TierArrow:hover {{ color: {ACCENT}; }}
-QToolButton#TierArrow:disabled {{ color: rgba(255,255,255,0.15); }}
-#TierArrows {{ background: {PANEL_BG}; }}
-#PageHint {{ background: transparent; border: none; color: {MUTED}; font-size: 9pt; padding: 2px 10px; }}
-#PageHint:hover {{ color: {ACCENT}; }}
-#SectionHeader {{ border: none; border-bottom: 2px solid {ACCENT}; padding-bottom: 6px; }}
-#SectionHeaderTitle {{ font-size: 15pt; font-weight: 700; color: #ffffff; }}
-#SectionHeaderNote {{ color: {MUTED}; font-size: 9.5pt; font-weight: 500; }}
-#StatTile {{ background: rgba(12,13,16,0.52); border: 1px solid {PANEL_BORDER}; border-radius: 0; }}
-#InsetTile {{ background: rgba(14,15,18,0.62); border: 1px solid rgba(255,255,255,0.11); border-radius: 0; }}
-#StatNumber {{ font-size: 14pt; font-weight: 700; color: #ffffff; }}
-#LevelBadge {{ background: rgba(12,13,16,0.6); border: 1px solid rgba(0,158,236,0.5); border-radius: 0; padding: 4px 10px;
-               font-weight: 800; font-size: 8.5pt; color: #ffffff; }}
-#FilterBtn {{ background: {BUTTON_BG}; border: 1px solid {BAR_BORDER}; border-radius: 3px; padding: 3px 8px;
-              font-size: 9pt; font-weight: 600; color: rgba(255,255,255,0.9); }}
-#FilterBtn:hover {{ border-color: {ACCENT}; }}
-#FilterBtn:checked {{ border-color: {ACCENT}; background: {ACCENT}; color: #ffffff; }}
-#ElementBtn {{ border: 1px solid {BAR_BORDER}; border-radius: 3px; padding: 4px; background: {BUTTON_BG}; }}
-#ElementBtn:hover {{ border-color: {ACCENT}; }}
-#CharRow {{ border-radius: 0; }}
-#CharRow:hover, #CharRow[selected="true"] {{ background: rgba(0,158,236,0.15); }}
-#AddRow {{ border: 1px dashed #4a4d57; border-radius: 0; color: {ACCENT}; }}
-#AddRow:hover {{ background: rgba(0,158,236,0.12); }}
 QPushButton {{ background: {BUTTON_BG}; border: 1px solid {BAR_BORDER}; border-radius: 3px; padding: 7px 14px;
                color: rgba(255,255,255,0.9); font-weight: 600; }}
 QPushButton:hover {{ border-color: {ACCENT}; }}
 QPushButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: #ffffff; }}
 QPushButton:disabled {{ color: #5d6370; background: #25262b; border-color: #2c2d33; }}
-QPushButton#Primary {{ background: {ACCENT}; border-color: {ACCENT}; color: #ffffff; }}
-QPushButton#Primary:hover {{ background: #1aaaf0; }}
-QPushButton#Primary:disabled {{ background: #25262b; border-color: #2c2d33; color: #5d6370; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QPlainTextEdit, QTextBrowser, QListWidget, QTableWidget {{
     background: rgba(0,0,0,0.28); border: 1px solid {BAR_BORDER}; border-radius: 4px; padding: 6px 10px;
     selection-background-color: rgba(0,158,236,0.45);
@@ -478,19 +853,11 @@ QCalendarWidget QAbstractItemView {{ background: {PANEL_BG}; color: #ffffff; out
 QCalendarWidget QAbstractItemView:disabled {{ color: rgba(255,255,255,0.3); }}
 QComboBox:disabled {{ background: #25262b; color: rgba(255,255,255,0.8); border-color: {BAR_BORDER}; }}
 /* talent levels: just the number until hovered (blue), a 1-15 list when clicked */
-QComboBox#TalentBox {{ background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 2px 8px;
-                       font-size: 13pt; font-weight: 700; color: #ffffff; }}
-QComboBox#TalentBox:hover {{ background: rgba(0,158,236,0.18); border-color: {ACCENT}; }}
-QComboBox#TalentBox:on {{ background: rgba(0,158,236,0.25); border-color: {ACCENT}; }}
-QComboBox#TalentBox:disabled {{ background: transparent; border-color: transparent; color: #ffffff; }}
-QComboBox#TalentBox[boosted="true"] {{ color: #6cc6f5; }}
 QToolButton#LevelPick {{ background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 2px 6px;
                          font-size: 13pt; font-weight: 700; color: #ffffff; }}
 QToolButton#LevelPick:hover {{ background: rgba(0,158,236,0.18); border-color: {ACCENT}; }}
 QToolButton#LevelPick[boosted="true"] {{ color: #6cc6f5; }}
 QToolButton#LevelPick::menu-indicator {{ image: none; width: 0; }}
-QComboBox#TalentBox::drop-down {{ width: 0; border: none; }}
-QComboBox#TalentBox::down-arrow {{ image: none; width: 0; }}
 QComboBox QAbstractItemView {{ background: {PANEL_BG}; border: 1px solid {PANEL_BORDER}; selection-background-color: rgba(0,158,236,0.35); }}
 QListWidget {{ outline: 0; }}
 QListWidget::item {{ border: 1px solid transparent; border-radius: 0; padding: 4px; }}
@@ -500,21 +867,8 @@ QHeaderView::section {{ background: {BUTTON_BG}; border: none; padding: 4px; }}
 QDialog {{ background: {PAGE_BG}; }}
 /* popups: no window frame, a black see-through box over the dimmed app */
 QDialog#Popup {{ background: transparent; }}
-#PopupPanel {{ background: rgba(8,8,10,0.86); border: 1px solid {BAR_BORDER}; }}
 /* the search overlay: no box, a big bar over the dimmed app and the matches under it */
 #SearchPanel {{ background: transparent; border: none; }}
-QLineEdit#SearchBar {{ background: rgba(14,15,19,0.97); border: 1px solid {ACCENT}; border-radius: 0;
-                       border-top-right-radius: 10px; border-bottom-left-radius: 10px;
-                       padding: 12px 16px; font-size: 14pt; color: #ffffff; }}
-#SearchHint {{ color: rgba(255,255,255,0.72); font-size: 9.5pt; background: transparent; padding: 6px 0; }}
-#SearchSummary {{ color: #ffffff; font-size: 10pt; font-weight: 700; background: transparent; }}
-QListWidget#SearchResults {{ background: rgba(14,15,19,0.95); border: 1px solid {BAR_BORDER}; border-radius: 0;
-                             border-top-right-radius: 10px; border-bottom-left-radius: 10px; padding: 4px; }}
-#PopupPanel QListWidget {{ background: rgba(0,0,0,0.35); border: 1px solid {BAR_BORDER}; }}
-#PopupTitle {{ font-size: 13pt; font-weight: 700; color: #ffffff; }}
-QPushButton#PopupClose {{ background: transparent; border: none; padding: 2px 6px; color: rgba(255,255,255,0.6);
-                          font-size: 12pt; }}
-QPushButton#PopupClose:hover {{ color: #ffffff; }}
 QToolTip {{ background: {PANEL_BG}; color: #e5e7ec; border: 1px solid {PANEL_BORDER}; padding: 6px; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; }}
 QScrollBar::handle:vertical {{ background: #3a3d46; border-radius: 0; min-height: 30px; }}
@@ -529,51 +883,6 @@ QSlider::handle:horizontal {{ background: {ACCENT}; width: 14px; height: 14px; m
 """
 
 
-CORNER = 10  # containers: the top-right and bottom-left corners are rounded, the other two square
-SMALL_CORNER = 6  # (rows and tiles inside them)
-
-
-def corners(selectors, radius=CORNER):
-    """Style sheet rule rounding the top-right and bottom-left corners of these containers (Record Book's look)."""
-    return (f"{', '.join(selectors)} {{ border-radius: 0; border-top-right-radius: {radius}px; "
-            f"border-bottom-left-radius: {radius}px; }}\n")
-
-
-def corner_path(rect, radius=CORNER, top_right=True, bottom_left=True):
-    """A QPainterPath of rect with those corners rounded, for widgets that paint their own background."""
-    path = QPainterPath()
-    r = radius
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    path.moveTo(x, y)
-    if top_right:
-        path.lineTo(x + w - r, y)
-        path.quadTo(x + w, y, x + w, y + r)
-    else:
-        path.lineTo(x + w, y)
-    path.lineTo(x + w, y + h)
-    if bottom_left:
-        path.lineTo(x + r, y + h)
-        path.quadTo(x, y + h, x, y + h - r)
-    else:
-        path.lineTo(x, y + h)
-    path.closeSubpath()
-    return path
-
-
-# one look for every page's containers: the cards and panels share a fill and border (Home's cards), and the rows
-# and tiles inside them share theirs (their highlighted states, like a live entry or a needed domain, keep their colours)
-CARD_FILL, CARD_LINE, INSET_FILL = "rgba(28,29,35,0.95)", "#30323c", "rgba(12,13,16,0.45)"
-STYLESHEET += (f"#Card, #Selector, #HomePanel, #HomeCard, #TodoCard, #EndGameHeader, #EndGameCard, #TierListRow "
-               f"{{ background: {CARD_FILL}; border: 1px solid {CARD_LINE}; }}\n"
-               f"QFrame#HomeItem, QPushButton#HomeItem, #TodoHomeRow, #DomainRow, #StygianStats, QPushButton#EntryRow, "
-               f"#StatTile, #InsetTile {{ background: {INSET_FILL}; border: 1px solid {CARD_LINE}; }}\n")
-STYLESHEET += corners(["#Card", "#Selector", "#ElementBoard", "#HomePanel", "#HomeCard", "#TodoCard", "#EndGameHeader",
-                       "#EndGameCard", "#TierListRow", "#TierPool", "#PopupPanel", "#StatTile",
-                       "#InsetTile"])
-STYLESHEET += corners(["QPushButton#HomeItem", "QFrame#HomeItem", "#TodoHomeRow", "#DomainRow", "#StygianStats",
-                       "QPushButton#EntryRow", "QPushButton#SupportCard", "QPushButton#ModeCycle"], SMALL_CORNER)
-
-
 def themed_calendar(date_edit):
     """A date box with no arrow: clicking it opens a calendar in the app's look (it follows light / dark
     and the theme), and clicking a day picks it."""
@@ -584,27 +893,6 @@ def themed_calendar(date_edit):
     date_edit.installEventFilter(date_edit._calendar_opener)
     date_edit.lineEdit().installEventFilter(date_edit._calendar_opener)
     return date_edit
-
-
-def _style_calendar(calendar):
-    """Text arrows for the months (Qt's arrow icons are dark, lost on a dark background) and every day in
-    the normal text colour (not Qt's red weekends and dim weekdays)."""
-    from PySide6.QtGui import QBrush, QTextCharFormat
-
-    calendar.setGridVisible(False)
-    calendar.setVerticalHeaderFormat(calendar.VerticalHeaderFormat.NoVerticalHeader)
-    for name, text in (("qt_calendar_prevmonth", "\u2039"), ("qt_calendar_nextmonth", "\u203a")):
-        button = calendar.findChild(QToolButton, name)
-        if button is not None:
-            button.setIcon(QIcon())
-            button.setText(text)
-    plain = QTextCharFormat()
-    plain.setForeground(QBrush(QColor(theme.color("#e5e7ec"))))
-    for day in (Qt.Monday, Qt.Tuesday, Qt.Wednesday, Qt.Thursday, Qt.Friday, Qt.Saturday, Qt.Sunday):
-        calendar.setWeekdayTextFormat(day, plain)
-    header = QTextCharFormat()
-    header.setForeground(QBrush(QColor(theme.color("#8c909b"))))
-    calendar.setHeaderTextFormat(header)
 
 
 class _CalendarOpener(QObject):
@@ -622,120 +910,13 @@ class _CalendarOpener(QObject):
         return False
 
     def open(self):
-        from PySide6.QtCore import QPoint
-        from PySide6.QtWidgets import QCalendarWidget
+        from calendar_popup import open_calendar
 
-        edit = self.date_edit
-        calendar = QCalendarWidget(edit)
-        calendar.setWindowFlags(Qt.Popup)
-        calendar.setAttribute(Qt.WA_DeleteOnClose)
-        _style_calendar(calendar)
-        calendar.setSelectedDate(edit.date())
-        calendar.setMinimumDate(edit.minimumDate())
-        calendar.setMaximumDate(edit.maximumDate())
-
-        def picked(day):
-            edit.setDate(day)
-            calendar.close()
-
-        calendar.clicked.connect(picked)
-        calendar.activated.connect(picked)
-        calendar.adjustSize()
-        below = edit.mapToGlobal(QPoint(edit.width() - calendar.width(), edit.height() + 4))
-        screen = edit.screen().availableGeometry()
-        if below.y() + calendar.height() > screen.bottom():  # no room below: open above the box
-            below.setY(edit.mapToGlobal(QPoint(0, 0)).y() - calendar.height() - 4)
-        below.setX(max(screen.left(), min(below.x(), screen.right() - calendar.width())))
-        calendar.move(below)
-        calendar.show()
-        self.calendar = calendar
-
-
-def section_header(title, note=""):
-    """Prydwen's page section heading: a small blue square, bold uppercase title, a muted note on the
-    right and a blue underline. Returns (widget, note_label) so the note can be updated."""
-    box = QWidget()
-    box.setObjectName("SectionHeader")
-    box.setAttribute(Qt.WA_StyledBackground, True)
-    row = QHBoxLayout(box)
-    row.setContentsMargins(0, 0, 0, 6)
-    row.setSpacing(10)
-    mark = QLabel()
-    mark.setFixedSize(13, 13)
-    mark.setStyleSheet(f"background: {ACCENT};")
-    row.addWidget(mark, 0, Qt.AlignVCenter)
-    label = QLabel(title.upper())
-    label.setObjectName("SectionHeaderTitle")
-    row.addWidget(label)
-    row.addStretch()
-    note_label = QLabel(note)
-    note_label.setObjectName("SectionHeaderNote")
-    row.addWidget(note_label, 0, Qt.AlignVCenter)
-    return box, note_label
-
-
-def filter_button(text="", icon_url=None, tooltip="", size=36):
-    """Prydwen's square filter button (solid blue when active)."""
-    from PySide6.QtWidgets import QToolButton
-
-    btn = QToolButton()
-    btn.setObjectName("FilterBtn")
-    btn.setCheckable(True)
-    btn.setCursor(Qt.PointingHandCursor)
-    btn.setToolTip(tooltip)
-    if icon_url:
-        btn.setFixedSize(size, size)
-        btn.setIconSize(QSize(size - 12, size - 12))
-        gamedata.load_pixmap(icon_url, lambda pm: pm and btn.setIcon(QIcon(pm)))
-    else:
-        btn.setText(text)
-        btn.setFixedHeight(size)
-        btn.setMinimumWidth(size + 8)
-    return btn
-
-
-class FilterGroup(QWidget):
-    """A row of filter buttons where at most one is active. Clicking the active one clears it.
-
-    options: [(value, text, icon_url, tooltip)]. `value` is None when nothing is chosen.
-    """
-
-    changed = Signal(object)
-
-    def __init__(self, options, size=36, parent=None):
-        super().__init__(parent)
-        self.value = None
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
-        self.buttons = {}
-        for value, text, icon_url, tooltip in options:
-            btn = filter_button(text, icon_url, tooltip, size)
-            btn.clicked.connect(lambda _=False, v=value: self._clicked(v))
-            self.buttons[value] = btn
-            row.addWidget(btn)
-
-    def _clicked(self, value):
-        self.set_value(None if value == self.value else value)
-        self.changed.emit(self.value)
-
-    def set_value(self, value):
-        self.value = value
-        for v, btn in self.buttons.items():
-            btn.setChecked(v == value)
-
-
-def rarity_gradient(rect, rarity, fallback=("#2c2d33", "#3a3d46")):
-    top, bottom = RARITY_COLORS.get(rarity, fallback)
-    grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    grad.setColorAt(0, QColor(top))
-    grad.setColorAt(0.53, QColor(bottom))
-    grad.setColorAt(1, QColor(bottom))
-    return grad
+        self.calendar = open_calendar(self.date_edit)
 
 
 def shape_icon(shape, color="#e8e6e3", size=48):
-    """Nav icons drawn in code: house, circle, square, triangle, buff, book…"""
+    """Nav icons drawn in code: house, circle, square, triangle, buff…"""
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
@@ -772,6 +953,29 @@ def shape_icon(shape, color="#e8e6e3", size=48):
         p.drawEllipse(QRectF(size * 0.3, size * 0.08, size * 0.4, size * 0.34))
         p.drawRect(QRectF(size * 0.2, size * 0.42, size * 0.6, size * 0.1))
         p.drawLine(QPointF(size / 2, size * 0.52), QPointF(size / 2, size * 0.94))
+    elif shape == "person":  # a head and shoulders
+        p.drawEllipse(QPointF(size / 2, m + s * 0.25), s * 0.22, s * 0.22)
+        path = QPainterPath(QPointF(m + s * 0.08, size - m))
+        path.cubicTo(m + s * 0.08, m + s * 0.52, size - m - s * 0.08, m + s * 0.52, size - m - s * 0.08, size - m)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif shape == "sword":  # pointing up to the right: its blade, guard and grip
+        p.drawPolygon(QPolygonF([QPointF(size - m, m), QPointF(size - m - s * 0.04, m + s * 0.26), QPointF(m + s * 0.46, m + s * 0.76),
+                                 QPointF(m + s * 0.24, m + s * 0.54), QPointF(m + s * 0.74, m + s * 0.04)]))
+        p.drawLine(QPointF(m + s * 0.12, m + s * 0.52), QPointF(m + s * 0.48, m + s * 0.88))
+        p.drawLine(QPointF(m + s * 0.28, m + s * 0.72), QPointF(m, size - m))
+    elif shape == "flower":  # the first artifact of a set: five petals
+        import math
+
+        for n in range(5):
+            a = math.radians(72 * n - 90)
+            p.drawEllipse(QPointF(size / 2 + math.cos(a) * s * 0.3, size / 2 + math.sin(a) * s * 0.3), s * 0.19, s * 0.19)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(size / 2, size / 2), s * 0.06, s * 0.06)
+    elif shape == "globe":
+        p.drawEllipse(QRectF(m, m, s, s))
+        p.drawEllipse(QRectF(size / 2 - s * 0.22, m, s * 0.44, s))
+        p.drawLine(QPointF(m, size / 2), QPointF(size - m, size / 2))
     elif shape == "refresh":  # circular arrow
         p.drawArc(QRectF(m, m, s, s), 60 * 16, 290 * 16)
         tip = QPointF(m + s * 0.75, m + s * 0.067)
@@ -811,170 +1015,17 @@ def shape_icon(shape, color="#e8e6e3", size=48):
             p.drawLine(inner, outer)
         p.drawEllipse(centre, s * 0.33, s * 0.33)
         p.drawEllipse(centre, s * 0.12, s * 0.12)
-    elif shape == "book":
-        p.setBrush(QColor(color))
-        p.drawRoundedRect(QRectF(m, m, s, s), 4, 4)
-        p.setPen(QPen(QColor("#15171c"), size * 0.06))
-        p.drawLine(QPointF(m + s * 0.25, m), QPointF(m + s * 0.25, size - m))
+    elif shape == "search":  # a magnifying glass
+        p.drawEllipse(QRectF(m, m, s * 0.72, s * 0.72))
+        p.drawLine(QPointF(m + s * 0.64, m + s * 0.64), QPointF(size - m, size - m))
+    elif shape == "new":  # a sparkle, with a small one beside it
+        for x, y, r in ((m + s * 0.4, m + s * 0.56, s * 0.44), (m + s * 0.86, m + s * 0.14, s * 0.16)):
+            path = QPainterPath(QPointF(x, y - r))
+            for dx, dy in ((r, 0), (0, r), (-r, 0), (0, -r)):
+                path.quadTo(QPointF(x, y), QPointF(x + dx, y + dy))
+            p.drawPath(path)
     p.end()
     return QIcon(pm)
-
-
-class ImageTile(QWidget):
-    """Square picture with a rarity background and a badge in the bottom-right corner.
-
-    With two images it shows them split diagonally, the second over the first.
-    With no image it shows a "+" placeholder (or nothing if show_plus is False).
-    """
-
-    clicked = Signal()
-
-    def __init__(self, size=96, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(size, size)
-        self.setCursor(Qt.PointingHandCursor)
-        self._pixmaps = []
-        self._badge = ""
-        self._rarity = 0
-        self.show_plus = True
-        self.instant_tip = False  # show the tooltip at once on hover (not after Qt's usual delay)
-        self._urls = []
-
-    def set_content(self, urls, rarity=0, badge=""):
-        self._urls = list(urls)
-        self._rarity = rarity
-        self._badge = badge
-        self._pixmaps = [None] * len(self._urls)
-        for i, url in enumerate(self._urls):
-            gamedata.load_pixmap(url, lambda pm, i=i, url=url: self._loaded(i, url, pm))
-        self.update()
-
-    def clear(self):
-        self.set_content([], 0, "")
-
-    def _loaded(self, i, url, pm):
-        if i < len(self._urls) and self._urls[i] == url:
-            self._pixmaps[i] = pm
-            self.update()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-
-    def enterEvent(self, event):
-        super().enterEvent(event)
-        if self.instant_tip and self.toolTip():
-            from PySide6.QtGui import QCursor
-            from PySide6.QtWidgets import QToolTip
-
-            QToolTip.showText(QCursor.pos(), self.toolTip(), self)
-
-    def leaveEvent(self, event):
-        super().leaveEvent(event)
-        if self.instant_tip:
-            from PySide6.QtWidgets import QToolTip
-
-            QToolTip.hideText()
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        clip = QPainterPath()
-        clip.addRect(rect)
-        p.setClipPath(clip)
-
-        if self._urls:
-            p.fillRect(rect, rarity_gradient(rect, self._rarity))
-            for i, pm in enumerate(self._pixmaps):
-                if pm is None:
-                    continue
-                if i == 1:  # second artifact set: lower-right triangle on top of the first
-                    tri = QPainterPath()
-                    tri.addPolygon(QPolygonF([rect.topRight(), rect.bottomRight(), rect.bottomLeft()]))
-                    p.setClipPath(tri.intersected(clip))
-                    p.fillRect(rect, QColor(0, 0, 0, 60))
-                scaled = pm.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                p.drawPixmap(
-                    int(rect.center().x() - scaled.width() / 2), int(rect.center().y() - scaled.height() / 2), scaled
-                )
-            if len(self._pixmaps) == 2:
-                p.setClipPath(clip)
-                p.setPen(QPen(QColor(255, 255, 255, 150), 1.5))
-                p.drawLine(rect.topRight(), rect.bottomLeft())
-        else:
-            p.fillRect(rect, QColor(0, 0, 0, 70))
-            if self.show_plus:
-                p.setPen(QPen(QColor(theme.accent_hex()), 1.5, Qt.DashLine))
-                p.drawRect(rect.adjusted(2, 2, -2, -2))
-                p.setPen(QColor(theme.color(ACCENT)))
-                f = QFont("Segoe UI", int(self.height() / 4))
-                p.setFont(f)
-                p.drawText(rect, Qt.AlignCenter, "+")
-
-        p.setClipping(False)
-        p.setPen(QPen(QColor(theme.color(PANEL_BORDER)), 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawRect(rect)
-        if self._badge:
-            # sized to the tile, so on a small one it covers only a corner of the picture
-            small = self.height() < 80
-            f = QFont("Segoe UI", 7 if small else 9, QFont.Bold)
-            p.setFont(f)
-            w = p.fontMetrics().horizontalAdvance(self._badge) + (6 if small else 10)
-            h = 13 if small else 17
-            badge = QRectF(rect.right() - w - 2, rect.bottom() - h - 2, w, h)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(10, 11, 14, 184))
-            p.drawRect(badge)
-            p.setPen(QColor("#ffffff"))
-            p.drawText(badge, Qt.AlignCenter, self._badge)
-        p.end()
-
-
-class ColumnGrid(QWidget):
-    """Lays its widgets out in two columns when there's room, otherwise one, so it never forces
-    a horizontal scrollbar. Widgets in the same row share its height.
-    """
-
-    def __init__(self, items, spacing=14, min_column_width=0, parent=None):
-        super().__init__(parent)
-        self.items = list(items)
-        self.min_column_width = min_column_width
-        self.columns = 0
-        self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setSpacing(spacing)
-        # Our own minimumSizeHint decides how narrow we may get, not the grid's 2-column minimum.
-        self.grid.setSizeConstraint(QLayout.SetNoConstraint)
-        self._arrange(2)
-
-    def _column_min(self):
-        return max([self.min_column_width] + [w.minimumSizeHint().width() for w in self.items])
-
-    def minimumSizeHint(self):
-        hint = super().minimumSizeHint()
-        return QSize(self._column_min(), hint.height())
-
-    def _columns_for(self, width):
-        return 2 if width >= 2 * self._column_min() + self.grid.spacing() else 1
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._arrange(self._columns_for(event.size().width()))
-
-    def _arrange(self, columns):
-        if columns == self.columns:
-            return
-        self.columns = columns
-        for w in self.items:
-            self.grid.removeWidget(w)
-        for c in range(2):
-            self.grid.setColumnStretch(c, 1 if c < columns else 0)
-        for n, w in enumerate(self.items):
-            self.grid.addWidget(w, n // columns, n % columns)
-        self.updateGeometry()
 
 
 class FlowLayout(QLayout):
@@ -1039,255 +1090,6 @@ class FlowLayout(QLayout):
         return y + line - rect.y() + margins.bottom()
 
 
-class RemoteIcon(QLabel):
-    """A QLabel that shows an image from a URL, scaled to a fixed size."""
-
-    def __init__(self, size=32, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(size, size)
-        self._url = None
-
-    def set_url(self, url):
-        self._url = url
-        self.clear()
-        if url:
-            gamedata.load_pixmap(url, lambda pm, url=url: self._loaded(url, pm))
-
-    def _loaded(self, url, pm):
-        if url == self._url and pm is not None:
-            self.setPixmap(pm.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-
-
-def card_pixmap(portrait, element_pm, rarity, size=96, logged=False, border=None):
-    """A character card: rarity background, portrait, element symbol top-left (a weapon: its type's), ✔ if logged,
-    and an optional coloured border (used for the selected character).
-
-    Drawn at 2x so it stays crisp on high-DPI screens.
-    """
-    scale = 2
-    full = size * scale
-    pm = QPixmap(full, full)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setRenderHint(QPainter.SmoothPixmapTransform)
-    rect = QRectF(0, 0, full, full)
-    p.fillRect(rect, rarity_gradient(rect, rarity))
-    if portrait is not None:
-        p.drawPixmap(rect.toRect(), portrait.scaled(full, full, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-    if element_pm is not None:  # Prydwen: element icon in a small dark square, top-left
-        d = full * 0.26
-        badge = QRectF(0, 0, d, d)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(10, 11, 14, 184))
-        p.drawRect(badge)
-        p.drawPixmap(badge.adjusted(3 * scale, 3 * scale, -3 * scale, -3 * scale).toRect(),
-                     element_pm.scaled(int(d), int(d), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-    if logged:
-        d = full * 0.24
-        badge = QRectF(full - d, full - d, d, d)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(theme.color(ACCENT)))
-        p.drawRect(badge)
-        p.setPen(QPen(QColor("#ffffff"), 2.5 * scale))
-        p.drawLine(QPointF(badge.left() + d * 0.27, badge.top() + d * 0.52), QPointF(badge.left() + d * 0.44, badge.top() + d * 0.7))
-        p.drawLine(QPointF(badge.left() + d * 0.44, badge.top() + d * 0.7), QPointF(badge.left() + d * 0.75, badge.top() + d * 0.32))
-    width = 3.5 * scale if border else 1 * scale
-    p.setPen(QPen(QColor(border or "#333741"), width))
-    p.setBrush(Qt.NoBrush)
-    inset = width / 2
-    p.drawRect(rect.adjusted(inset, inset, -inset, -inset))
-    p.end()
-    return pm
-
-
-def _soft_blur(pixmap, radius):
-    """Gaussian-blur a (small) picture by radius pixels, same size out."""
-    from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene
-
-    scene = QGraphicsScene()
-    item = QGraphicsPixmapItem(pixmap)
-    effect = QGraphicsBlurEffect()
-    effect.setBlurRadius(radius)
-    effect.setBlurHints(QGraphicsBlurEffect.QualityHint)
-    item.setGraphicsEffect(effect)
-    scene.addItem(item)
-    out = QPixmap(pixmap.size())
-    out.fill(Qt.transparent)
-    p = QPainter(out)
-    scene.render(p, QRectF(out.rect()), QRectF(pixmap.rect()))
-    p.end()
-    return out
-
-
-class Nebula:
-    """A starry haze in one colour, like the backdrop of the game's character screen, that moves: soft blurred
-    clouds (brightest in the middle, behind the character) sway slowly, a thinner mist drifts across them the other
-    way, and stars fade in and out over a still field of faint ones. paint(painter, seconds) draws it at a moment;
-    made once per page size and colour."""
-
-    DRIFT = 0.05  # how far the clouds sway, as a share of the page
-    DIM = 60  # the fog darkened by 10% and then 15% more (1 - 0.9 * 0.85 of 255)
-    SCALE = 6  # the clouds are worked out this many times smaller (they're blurred anyway), then scaled up
-
-    def __init__(self, width, height, color, ratio=1.0, seed=7):
-        import random
-
-        rng = random.Random(seed)
-        self.w, self.h = w, h = max(1, width), max(1, height)
-        base = QColor(color)
-
-        def mix(c, other, share):
-            return QColor(int(c.red() + (other.red() - c.red()) * share),
-                          int(c.green() + (other.green() - c.green()) * share),
-                          int(c.blue() + (other.blue() - c.blue()) * share))
-
-        black, white = QColor(6, 7, 10), QColor(255, 255, 255)
-        self.deep = deep = mix(base, black, 0.74)
-        mid, self.light = mix(base, black, 0.3), mix(base, white, 0.35)
-        light = self.light
-        self.margin = m = int(max(w, h) * self.DRIFT) + 4  # room to sway without showing an edge
-
-        def cloud(p, cx, cy, radius, c, alpha, stretch=1.0):
-            g = QRadialGradient(QPointF(0, 0), radius)
-            for stop, share in ((0.0, 1.0), (0.5, 0.45), (1.0, 0.0)):
-                k = QColor(c)
-                k.setAlpha(int(alpha * share))
-                g.setColorAt(stop, k)
-            p.save()
-            p.translate(cx, cy)
-            p.scale(stretch, 1 / stretch)
-            p.fillRect(QRectF(-radius, -radius, 2 * radius, 2 * radius), g)
-            p.restore()
-
-        def layer(fill, paint, blur):
-            # page plus margin, small, blurred, then scaled up to the screen's resolution
-            sw, sh = max(1, (w + 2 * m) // self.SCALE), max(1, (h + 2 * m) // self.SCALE)
-            small = QPixmap(sw, sh)
-            small.fill(fill)
-            p = QPainter(small)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.translate(m / self.SCALE, m / self.SCALE)  # page coordinates (small) from here
-            paint(p, w / self.SCALE, h / self.SCALE)
-            p.end()
-            out = _soft_blur(small, blur).scaled(int((w + 2 * m) * ratio), int((h + 2 * m) * ratio),
-                                                 Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            out.setDevicePixelRatio(ratio)
-            return out
-
-        def clouds(p, sw, sh):
-            big = max(sw, sh)
-            cloud(p, sw * 0.55, sh * 0.45, big * 0.6, mid, 230)  # the glow behind the character
-            cloud(p, sw * 0.58, sh * 0.42, big * 0.3, light, 110)
-            for _ in range(34):
-                cx, cy = rng.gauss(0.55, 0.28) * sw, rng.gauss(0.5, 0.3) * sh
-                kind = rng.random()
-                if kind < 0.45:
-                    cloud(p, cx, cy, big * rng.uniform(0.15, 0.4), mid, rng.randint(90, 170))
-                elif kind < 0.72:
-                    cloud(p, cx, cy, big * rng.uniform(0.08, 0.22), light, rng.randint(45, 105))
-                else:  # darker patches give the haze its depth
-                    cloud(p, cx, cy, big * rng.uniform(0.12, 0.3), black, rng.randint(50, 110))
-
-        def mist(p, sw, sh):  # long thin wisps, drawn over the clouds and drifting the other way
-            big = max(sw, sh)
-            for _ in range(16):
-                cx, cy = rng.uniform(-0.1, 1.1) * sw, rng.gauss(0.5, 0.25) * sh
-                cloud(p, cx, cy, big * rng.uniform(0.1, 0.25), light if rng.random() < 0.6 else mid,
-                      rng.randint(35, 80), stretch=rng.uniform(1.6, 2.6))
-
-        self.back = layer(deep, clouds, 4)
-        self.mist = layer(Qt.transparent, mist, 6)
-
-        # what stays still: a faint horizon, the darker edges, and a field of faint stars
-        self.front = QPixmap(int(w * ratio), int(h * ratio))
-        self.front.fill(Qt.transparent)
-        self.front.setDevicePixelRatio(ratio)
-        p = QPainter(self.front)
-        p.setRenderHint(QPainter.Antialiasing)
-        band = QLinearGradient(0, h * 0.55, 0, h)
-        for stop, (c, alpha) in ((0.0, (light, 0)), (0.35, (light, 55)), (0.6, (mid, 30)), (1.0, (black, 90))):
-            k = QColor(c)
-            k.setAlpha(alpha)
-            band.setColorAt(stop, k)
-        p.fillRect(QRectF(0, h * 0.55, w, h * 0.45), band)
-        vignette = QRadialGradient(QPointF(w * 0.5, h * 0.45), max(w, h) * 0.75)
-        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
-        vignette.setColorAt(0.7, QColor(0, 0, 0, 60))
-        vignette.setColorAt(1.0, QColor(0, 0, 0, 170))
-        p.fillRect(QRectF(0, 0, w, h), vignette)
-        p.setPen(Qt.NoPen)
-        for _ in range(int(w * h / 4000)):
-            star = QColor(white if rng.random() < 0.6 else light)
-            star.setAlpha(rng.randint(30, 120))
-            p.setBrush(star)
-            r = rng.uniform(0.5, 1.2)
-            p.drawEllipse(QPointF(rng.random() * w, rng.random() * h), r, r)
-        p.end()
-
-        # stars that pop in and out: (x, y, radius, colour, brightest, seconds per twinkle, phase)
-        self.stars = [(rng.random() * w, rng.random() * h, rng.uniform(0.8, 1.9),
-                       QColor(white if rng.random() < 0.6 else light), rng.randint(150, 255),
-                       rng.uniform(3, 9), rng.random()) for _ in range(int(w * h / 7000))]
-        # a few brighter stars, slower: a slightly larger dot in a soft glow
-        self.sparkles = [(rng.random() * w, rng.random() * h, rng.uniform(2.0, 3.0), rng.uniform(5, 12), rng.random())
-                         for _ in range(16)]
-
-    @staticmethod
-    def _pulse(t, period, phase, sharp=3):
-        """0 most of the time, rising to 1 and back once a period: a star appearing and fading."""
-        import math
-
-        return max(0.0, math.sin(2 * math.pi * (t / period + phase))) ** sharp
-
-    def paint(self, p, t):
-        import math
-
-        w, h, m = self.w, self.h, self.margin
-        p.save()
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(QRectF(0, 0, w, h), self.deep)
-
-        def at(pm, x, y):  # fractional positions, so the slow sway doesn't step pixel by pixel
-            size = pm.deviceIndependentSize()
-            p.drawPixmap(QRectF(x, y, size.width(), size.height()), pm, QRectF(pm.rect()))
-
-        tau = 2 * math.pi
-        at(self.back, -m + m * 0.8 * math.sin(tau * t / 47), -m + m * 0.5 * math.sin(tau * t / 61 + 1.3))
-        p.setOpacity(0.65 + 0.35 * math.sin(tau * t / 23))
-        at(self.mist, -m - m * 0.9 * math.sin(tau * t / 31 + 0.7), -m + m * 0.4 * math.cos(tau * t / 43))
-        p.setOpacity(1)
-        p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, self.DIM))
-        p.drawPixmap(0, 0, self.front)
-
-        p.setPen(Qt.NoPen)
-        for x, y, r, color, peak, period, phase in self.stars:
-            alpha = int(peak * self._pulse(t, period, phase))
-            if alpha < 6:
-                continue
-            k = QColor(color)
-            k.setAlpha(alpha)
-            p.setBrush(k)
-            p.drawEllipse(QPointF(x, y), r, r)
-        for x, y, size, period, phase in self.sparkles:
-            shown = self._pulse(t, period, phase, sharp=2)
-            if shown < 0.03:
-                continue
-            size *= 0.7 + 0.3 * shown
-            glow = QRadialGradient(QPointF(x, y), size * 3)
-            k = QColor(self.light)
-            k.setAlpha(int(120 * shown))
-            glow.setColorAt(0, k)
-            k.setAlpha(0)
-            glow.setColorAt(1, k)
-            p.setBrush(glow)
-            p.drawEllipse(QPointF(x, y), size * 3, size * 3)
-            p.setBrush(QColor(255, 255, 255, int(235 * shown)))
-            p.drawEllipse(QPointF(x, y), size, size)
-        p.restore()
-
-
 BOOSTED = "#6cc6f5"  # a talent level raised by a constellation (the accent's light shade, in every theme)
 
 
@@ -1312,6 +1114,3 @@ def tint(pixmap, color):
     p.fillRect(out.rect(), QColor(color))
     p.end()
     return out
-
-
-ICON_SIZE = QSize(22, 22)

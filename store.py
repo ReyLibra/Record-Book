@@ -155,8 +155,18 @@ class Store:
         self.conn.commit()
 
     def delete_character(self, char_id):
+        """Take a character and their runs out. Returns all of it, for restore()."""
+        taken = [(table, dict(row)) for table in ("characters", "dps_runs", "runs")
+                 for row in self.conn.execute(f"SELECT * FROM {table} WHERE char_id = ? ORDER BY rowid", (char_id,))]
         self.conn.execute("DELETE FROM characters WHERE char_id = ?", (char_id,))
         self.conn.commit()
+        return taken
+
+    def restore(self, taken):
+        """Put back what delete_character() or delete_run() took out, just as it was."""
+        with self.conn:
+            for table, row in taken:
+                self.conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join(':' + c for c in row)})", row)
 
     # ---------- runs (character log) ----------
     def runs(self, char_id):
@@ -227,8 +237,11 @@ class Store:
         return [r[0] for r in rows]
 
     def delete_run(self, run_id):
+        """Returns it, for restore()."""
+        taken = [("runs", dict(row)) for row in self.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,))]
         self.conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         self.conn.commit()
+        return taken
 
     def my_build(self, char_id):
         """A character's "My Build" (Characters page): their logged build if they're in the Record Book,
@@ -307,6 +320,11 @@ class Store:
         else:
             row = self.conn.execute("SELECT MAX(dps) FROM runs WHERE char_id = ?", (char_id,)).fetchone()
         return row[0] or 0
+
+    def best_of_everyone(self, mode):
+        """{char_id: their highest DPS in a mode (0: none)} for every logged character."""
+        best = dict(self.conn.execute("SELECT char_id, MAX(dps) FROM runs WHERE mode = ? GROUP BY char_id", (mode,)).fetchall())
+        return {r["char_id"]: best.get(r["char_id"]) or 0 for r in self.characters()}
 
     # ---------- favourites (the ★ on a log page) ----------
     def favourites(self):

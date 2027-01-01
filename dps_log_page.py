@@ -1,122 +1,304 @@
-"""DPS Log page: character art behind a character card (top left), the DPS mode (top right) and a
-column per element along the bottom."""
+"""DPS Log page: a lane per element with its logged characters, highest DPS first, and a side panel for the selected
+one (DPS, best logged team, splash art)."""
 
-from PySide6.QtCore import QEasingCurve, QSequentialAnimationGroup, QVariantAnimation, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPixmap
-from PySide6.QtWidgets import (
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QPushButton,
-    QScrollArea,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
-
-import math
 import random
-import time
+import re
+
+from PySide6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QAbstractButton, QPushButton, QSizePolicy, QWidget
 
 import gamedata
-import theme
+import look
 from dialogs import BuildDialog, CharacterSearchDialog, confirm
-from widgets import Nebula, RemoteIcon, card_pixmap, clear_layout
+from depth import (DeepFrame, Ground, NameAndNumber, PressedButton, Raised, Stage, clear, draw_lit, eased, gradient, draw_meter, draw_raised,
+                   key_pixmap, namecard_url)
+from look import Combo, Elided, Picture, label, rounded
+from widgets import clear_layout, talents_text, tint
 
-HOVER_CLEAR_DELAY_MS = 90  # avoids flicker when the mouse moves between rows
-ADD_FULL_WIDTH = 150  # narrower element columns say just '+ Add'
-BOARD_ORDER = ["PYRO", "HYDRO", "DENDRO", "ELECTRO", "ANEMO", "CRYO", "GEO"]
-# the art: in from the left (a page width away) to the middle, then a slow drift right; out to the right
-ART_ENTER_FROM = 1.1  # page widths
-ART_ENTER_MS = 520
-ART_DRIFT = 0.10  # page widths past the middle: 20% of the way from the left edge to the middle
-ART_DRIFT_MS = 20000
-ART_LEAVE_TO = 1.1
-ART_LEAVE_MS = 420
-GLOW_STRENGTH = 0.35  # the element glow behind the art once it's in the middle (0-1)
-GLOW_MS = 900
-GLOW_BREATH_MS = 4200  # one slow breath: dimmer and back
-GLOW_BREATH_DEPTH = 0.55  # how far it dims at the bottom of a breath (0-1)
-ART_SCALE = 0.9 * 1.15  # the character art's size, against the size that fills the page
-BACKDROP_FRAME_MS = 33  # the moving backdrop's frame rate (about 30 a second)
-BLUR_RADIUS = 60  # the glow's (Gaussian) blur, in pixels of the art at the page's size
-TEAM_CARD = 100  # teammate portraits on the card: three of them fill its width
-TEAM_AREA = TEAM_CARD + (TEAM_CARD - 4) // 2 + 30  # portrait, weapon/artifact icons and name
+BOARD_ORDER = look.ELEMENTS
 DPS_MODES = [("abyss", "Spiral Abyss"), ("fearless", "Stygian Fearless"), ("dire", "Stygian Dire")]
+LANE_MIN, LANE_MAX, LANE_GAP = 64, 130, 8
+CARD_MIN, CARD_MAX, CARD_GAP = 100, 216, 6
+SHARE = 5  # the cards are sized so this many fit a lane (or as many as the fullest lane has, down to CARD_MIN)
+ADD_WIDTH = 36
+CARD_OPACITY, ENTRY_OPACITY = 0.3, 0.55  # the name card behind a lane's entries; their faces, which it shows through
+PANEL_WIDTH, PANEL_NARROW, PANEL_WIDE = 360, 270, 420  # the side panel, by the page's width
+GEAR_WIDTH = 320  # a narrower one leaves out the pictures of the teammates' gear
+SHORT_PAGE = 700  # a page lower than this gets the smaller team portraits
 
 
-def _field_label(text):
-    label = QLabel(text)
-    label.setObjectName("FieldLabel")
-    return label
+# ---------- the lanes ----------
+class CharCard(Raised, QAbstractButton):
+    """A logged character on a raised card in a lane: portrait, DPS, overall rank, name and a bar of their DPS against your highest.
+    Outlined when they're the one in the side panel."""
 
-
-# ---------- bottom: the element board ----------
-class CharRow(QFrame):
-    """A logged character in an element column: portrait, name and DPS."""
-
-    hovered = Signal(object)  # char_id, or None when the mouse leaves
+    hovered = Signal(object)  # char_id
     picked = Signal(str)
-    open_log = Signal(str)  # clicked (anywhere in the row)
+    open_log = Signal(str)  # clicked (anywhere on the card)
     remove_requested = Signal(str)
+    shadow_radius = 12
 
-    def __init__(self, record, icon_url, selected):
-        super().__init__()
+    def __init__(self, record, icon_url, selected, rank, share, parent):
+        """rank: among everyone logged (0: no DPS yet); share: their DPS against the highest (0-1)."""
+        super().__init__(parent)
         self.char_id = record["char_id"]
-        self.setObjectName("CharRow")
-        self.setProperty("selected", "true" if selected else "false")
+        self.element = record["element"]
+        self.selected = selected
+        self._name, self._rank, self._share = record["name"], rank, share
+        self._dps = f"{record['best_dps']:,.0f}" if record["best_dps"] else "No data"
+        self._icons = {size: look.tile_pixmap(None, size) for size in (32, 40, 58)}
+        if icon_url:
+            gamedata.load_pixmap(icon_url, self._loaded)
         self.setCursor(Qt.PointingHandCursor)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 3, 6, 3)
-        layout.setSpacing(6)
-        icon = RemoteIcon(32)
-        icon.set_url(icon_url)
-        text = QVBoxLayout()
-        text.setSpacing(0)
-        self._full_name = record["name"]
-        name = QLabel(self._full_name)
-        name.setObjectName("RowName")
-        name.setMinimumWidth(10)
-        name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # elided to the column's width
-        dps = QLabel(f"{record['best_dps']:,.0f} DPS" if record["best_dps"] else "No Data")
-        dps.setObjectName("RowDps")
-        for w in (icon, name, dps):
-            w.setAttribute(Qt.WA_TransparentForMouseEvents)
-        text.addWidget(name)
-        text.addWidget(dps)
-        layout.addWidget(icon)
-        layout.addLayout(text, 1)
-        self._icon, self._name = icon, name
-        self.setToolTip(f"{self._full_name}\nClick to open the character log")
+        self.setAccessibleName(f"{self._name}, {self._dps}" + (f", rank {rank}" if rank else ""))
+        self.setToolTip(f"{self._name}\nClick to open the character log, right-click to remove")
+        self.clicked.connect(self._clicked)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        metrics = self._name.fontMetrics()
-        self._name.setText(metrics.elidedText(self._full_name, Qt.ElideRight, max(10, self._name.width())))
+    def _loaded(self, pm):
+        if pm is not None:
+            self._icons = {size: look.tile_pixmap(pm, size) for size in self._icons}
+            self.update()
+
+    def _clicked(self):
+        self.picked.emit(self.char_id)
+        self.open_log.emit(self.char_id)
+
+    def set_selected(self, on):
+        if on != self.selected:
+            self.selected = on
+            self.update()
 
     def enterEvent(self, event):
+        super().enterEvent(event)
         self.hovered.emit(self.char_id)
 
-    def leaveEvent(self, event):
-        self.hovered.emit(None)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.picked.emit(self.char_id)
-            self.open_log.emit(self.char_id)  # anywhere in its cell
+    def focusInEvent(self, event):  # (moving through the lanes with Tab shows each character too)
+        super().focusInEvent(event)
+        if event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            self.hovered.emit(self.char_id)
 
     def contextMenuEvent(self, event):
-        menu = QMenu(self)
+        menu = look.menu(self, danger=True)
         menu.addAction("Remove from Record Book", lambda: self.remove_requested.emit(self.char_id))
         menu.exec(event.globalPos())
 
+    def paintEvent(self, _event):
+        p = look.painter(self)
+        p.setOpacity(ENTRY_OPACITY)
+        draw_raised(p, look.snap(p, self.rect()), 12)
+        p.setOpacity(1)
+        if self.selected:
+            p.setPen(QPen(QColor(look.outline(self.element)), 2))
+            p.setBrush(Qt.NoBrush)
+            look.box(p, look.snap(p, self.rect()).adjusted(1, 1, -1, -1), 11.5)
+        small = self.height() < 80 or self.width() < 122
+        large = self.width() >= 180 and self.height() >= 104  # (a maximized window)
+        size, side = (32, 7) if small else (58, 12) if large else (40, 9)
+        name_high, gap, bar = (16, 2, 5) if small else (22, 4, 7) if large else (20, 4, 6)
+        top = (self.height() - (size + gap + name_high + gap + bar)) / 2
+        room = self.width() - 2 * side
+        icon = self._icons[size]
+        look.put(p, QRectF(side, top, size, size), icon)
+        left, line = side + size + (12 if large else 6), size / 2
+        has_dps = self._share > 0
+        p.setPen(QColor(look.TEXT if has_dps else look.SOFT))
+        p.setFont(look.font((13 if small else 17 if large else 14) if has_dps else 15 if large else 12, bold=has_dps))
+        p.drawText(QRectF(left, top, self.width() - left, line), Qt.AlignVCenter, self._dps)
+        p.setPen(QColor(look.SOFT))
+        if self._rank or large:
+            p.setFont(look.font(12 if small else 14 if large else 13))
+            p.drawText(QRectF(left, top + line, self.width() - left, line), Qt.AlignVCenter, f"Rank {self._rank}" if self._rank else "Not ranked")
+        p.setPen(QColor(look.TEXT))
+        for pixels in (13, 12, 11, 10) if small else (15, 14, 13) if large else (14, 13, 12, 11):  # (a long name is written smaller before it's cut)
+            p.setFont(look.font(pixels, bold=True))
+            if p.fontMetrics().horizontalAdvance(self._name) <= room:
+                break
+        p.drawText(QRectF(side, top + size + gap, room, name_high), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(self._name, Qt.ElideRight, int(room)))
+        track = QRectF(side, top + size + 2 * gap + name_high, room, bar)
+        panel = look.panel(self.element)
+        draw_meter(p, track, self._share, look.bar(self.element),
+                   look.mix(panel, "#ffffff", 0.1) if look.DARK else look.mix(panel, "#1f2a5a", 0.05))
+        p.end()
 
-class ElementBoard(QFrame):
-    """One column per element along the bottom of the page: its symbol, the characters you've logged
-    (highest DPS first) and "+ Add Character"."""
 
-    MIN_ROWS, MAX_ROWS = 1, 5  # characters a column shows before it scrolls (with the window's height)
+class Strip(QWidget):
+    """The part of a lane its cards are in. When they don't all fit, the wheel or the arrows at its ends move them."""
+
+    def __init__(self):
+        super().__init__()
+        self.cards = []
+        self.add = None
+        self.card_width = CARD_MIN
+        self._offset = 0
+        self._glide = QVariantAnimation(self, duration=180)
+        self._glide.setEasingCurve(QEasingCurve.OutCubic)
+        self._glide.valueChanged.connect(self._moved)
+        self._arrows = []
+        for text, way in (("‹", -1), ("›", 1)):
+            arrow = QPushButton(text, self)
+            arrow.setObjectName("LkArrow")
+            arrow.setCursor(Qt.PointingHandCursor)
+            arrow.setFocusPolicy(Qt.NoFocus)
+            arrow.setToolTip("Show more")
+            arrow.clicked.connect(lambda _=False, w=way: self.move_by(w * (self.card_width + CARD_GAP)))
+            arrow.hide()
+            self._arrows.append(arrow)
+
+    def _most(self):
+        return max(0, len(self.cards) * (self.card_width + CARD_GAP) + ADD_WIDTH - self.width())
+
+    def place(self):
+        self._offset = max(0, min(self._offset, self._most()))
+        x, high = -round(self._offset), self.height()
+        edge = 7 if high >= 90 else 4
+        for card in self.cards:
+            card.setGeometry(x, edge, self.card_width, high - 2 * edge)
+            x += self.card_width + CARD_GAP
+        if self.add is not None:
+            self.add.setGeometry(x, edge, ADD_WIDTH, high - 2 * edge)
+        for arrow, shown, left in zip(self._arrows, (self._offset > 0, self._offset < self._most()), (2, self.width() - 26)):
+            arrow.setGeometry(left, (high - 30) // 2, 24, 30)
+            arrow.setVisible(shown)
+            arrow.raise_()
+
+    def _moved(self, value):
+        self._offset = value
+        self.place()
+
+    def move_by(self, pixels):
+        target = max(0, min((self._glide.endValue() if self._glide.state() == QVariantAnimation.Running else self._offset)
+                            + pixels, self._most()))
+        self._glide.stop()
+        self._glide.setStartValue(float(self._offset))
+        self._glide.setEndValue(float(target))
+        self._glide.start()
+
+    def show_card(self, card):
+        """Move just enough to have all of a card in view."""
+        n = self.cards.index(card)
+        left = n * (self.card_width + CARD_GAP)
+        room = self.width() - 28  # (clear of the arrows)
+        if left - 28 < self._offset:
+            self._offset = max(0, left - 28)
+        elif left + self.card_width > self._offset + room:
+            self._offset = left + self.card_width - room
+        self.place()
+
+    def wheelEvent(self, event):
+        step = event.angleDelta().y() or event.angleDelta().x()
+        if self._most() and step:
+            self.move_by(-step / 120 * (self.card_width + CARD_GAP))
+            event.accept()
+        else:
+            event.ignore()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.place()
+
+
+class Lane(Ground, Raised, QWidget):
+    """An element's row: its symbol, name and how many are logged, then its characters and a + to add one."""
+
+    add_requested = Signal(str)
+
+    def __init__(self, element):
+        super().__init__()
+        self.element = element
+        self.setMinimumHeight(LANE_MIN)
+        self.setMaximumHeight(LANE_MAX)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._symbol = None
+        self._card = self._art = self._whose = None  # its best character's name card, behind its entries
+        self._row = look.hbox(self, spacing=0)
+        self.strip = Strip()
+        self._row.addWidget(self.strip)
+        self.set_head(104)
+        add = PressedButton("+", element, self.strip)
+        add.setCursor(Qt.PointingHandCursor)
+        add.setToolTip(f"Add a {gamedata.pretty(element)} character to your Record Book")
+        add.setAccessibleName(f"Add a {gamedata.pretty(element)} character")
+        add.clicked.connect(lambda: self.add_requested.emit(element))
+        self.strip.add = self.add = add
+        look.element_symbol(element, 52, self._symbol_loaded)
+
+    def _symbol_loaded(self, pm):
+        self._symbol = tint(pm, "#ffffff")
+        self.update()
+
+    def show_best(self, info):
+        url = namecard_url(info) if info is not None else None
+        if url == self._whose:
+            return
+        self._whose, self._card, self._art = url, None, None
+
+        def loaded(pm):
+            if url == self._whose:
+                self._card, self._art = pm, None
+                self.update()
+
+        if url:
+            gamedata.load_pixmap(url, loaded)
+        self.update()
+
+    def _draw_art(self, p):
+        """The name card behind the entries, faint, fading out to the left (as large in every lane)."""
+        w, h = self.width(), self.height()
+        if not self.strip.cards or self._card is None:
+            return
+        ratio = self.devicePixelRatioF()
+        key = w, h, ratio
+        if self._art is None or self._art[0] != key:
+            card = self._card
+            wide = min(w - self.head, h * 6)
+            pm = look.canvas(wide, h, ratio)
+            q = look.painter(pm)
+            q.setClipPath(rounded(QRectF(0, 0, wide, h), 0, 12, 12, 0))
+            shown = max(wide, h * card.width() / card.height())  # how wide the whole card is drawn
+            tall = shown * card.height() / card.width()
+            look.put(q, QRectF(wide - shown, (h - tall) * 0.42, shown, tall), card)
+            q.setClipping(False)
+            q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            q.fillRect(QRectF(0, 0, wide, h), gradient((0, 0), (wide * 0.8, 0),
+                                                       [(at, clear("#000000", a)) for at, a in eased(0, 1, 255 * CARD_OPACITY)]))
+            q.end()
+            self._art = key, pm, wide
+        look.paste(p, self._art[1], w - self._art[2])
+
+    def set_head(self, width):
+        self.head = width
+        self._row.setContentsMargins(width + 7, 0, 7, 0)
+        self.update()
+
+    def paintEvent(self, _event):
+        p = look.painter(self)
+        draw_lit(p, look.snap(p, self.rect()), 12, look.panel(self.element))
+        self._draw_art(p)
+        p.save()
+        shaded = QPainterPath()  # (cards moved out of view leave no shadow, and none shows through a card)
+        shaded.addRect(QRectF(self.strip.geometry()))
+        for card in self.strip.cards:
+            shaded = shaded.subtracted(rounded(QRectF(card.geometry()).translated(self.strip.pos()), 12, 12, 12, 12))
+        p.setClipPath(shaded)
+        self.draw_shadows(p)
+        p.restore()
+        small = self.height() < 86
+        size, gap = (28, 1) if small else (36, 3)
+        top, left = (self.height() - (size + gap + 36)) / 2, 11 if self.head < 100 else 14
+        if self._symbol is not None:
+            pm = key_pixmap(self._symbol, "symbol", self.element, round(size * self.devicePixelRatioF()), False, 0.62)
+            look.put(p, QRectF(left, top, size, size), pm)
+        look.write(p, look.font(14, bold=True), look.TEXT,
+                   QRectF(left, top + size + gap, self.head - left, 20), Qt.AlignVCenter, gamedata.pretty(self.element))
+        look.write(p, look.font(12), look.SOFT,
+                   QRectF(left, top + size + gap + 19, self.head - left, 16), Qt.AlignVCenter, f"{len(self.strip.cards)} logged")
+        p.end()
+
+
+class ElementBoard(QWidget):
+    """The seven lanes. Their cards share one width, so they line up from lane to lane."""
 
     hovered = Signal(object)
     picked = Signal(str)
@@ -124,196 +306,118 @@ class ElementBoard(QFrame):
     add_requested = Signal(str)  # element
     remove_requested = Signal(str)
     mode_changed = Signal(str)  # 'abyss' / 'fearless' / 'dire'
-    fitted = Signal()  # its size limits changed (the page re-checks what fits)
 
     def __init__(self, mode="abyss"):
         super().__init__()
-        self.setObjectName("ElementBoard")
         self.records = []
         self.index = None
         self.selected_id = None
         self.mode = mode
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        columns = QHBoxLayout()
-        columns.setSpacing(0)
-        self.lists = {}
-        self.scrolls = {}
-        for n, element in enumerate(BOARD_ORDER):
-            column = QFrame()
-            column.setObjectName("ElementColumn")
-            column.setProperty("alt", "true" if n % 2 else "false")
-            col = QVBoxLayout(column)
-            col.setContentsMargins(6, 10, 6, 8)
-            col.setSpacing(8)
-            symbol = RemoteIcon(40)
-            symbol.set_url(gamedata.element_icon_url(element))
-            symbol.setToolTip(gamedata.pretty(element))
-            col.addWidget(symbol, 0, Qt.AlignHCenter)
-            name = QLabel(gamedata.pretty(element))
-            name.setObjectName("ColumnName")
-            name.setAlignment(Qt.AlignHCenter)
-            name.setStyleSheet(f"color: {gamedata.ELEMENT_COLORS[element]};")
-            col.addWidget(name)
-            host = QWidget()
-            rows = QVBoxLayout(host)
-            rows.setContentsMargins(0, 0, 0, 0)
-            rows.setSpacing(3)
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # no bar shown; the mouse wheel still scrolls
-            scroll.setWidget(host)
-            col.addWidget(scroll, 1)
-            self._column = column
-            self.lists[element] = rows
-            self.scrolls[element] = scroll
-            columns.addWidget(column, 1)
-        layout.addLayout(columns)
-
-    def _add_text(self):
-        """'+ Add Character', or just '+ Add' when the columns are narrow (the smallest window)."""
-        column = self._column.width() if hasattr(self, "_column") else 0
-        return "+  Add" if 0 < column < ADD_FULL_WIDTH else "+  Add Character"
+        self._rows = []  # every card
+        self.lanes = {}
+        v = look.vbox(self, 0, LANE_GAP)
+        for element in BOARD_ORDER:
+            lane = self.lanes[element] = Lane(element)
+            lane.add_requested.connect(self.add_requested)
+            v.addWidget(lane, 1)
+        v.addStretch()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        text = self._add_text()
-        for add in self.findChildren(QPushButton, "AddRow"):
-            add.setText(text)
+        self._fit()
+
+    def _fit(self):
+        head = 104 if self.width() >= 700 else 78
+        most = max([SHARE] + [len(lane.strip.cards) for lane in self.lanes.values()])
+        width = (self.width() - head - 14 - ADD_WIDTH) // most - CARD_GAP
+        width = max(CARD_MIN, min(CARD_MAX, width))
+        for lane in self.lanes.values():
+            if lane.head != head:
+                lane.set_head(head)
+            lane.strip.card_width = width
+            lane.strip.place()
 
     def set_mode(self, mode):
         self.mode = mode
         self.mode_changed.emit(mode)
 
     def mark_selected(self, char_id):
-        for row in self.findChildren(CharRow):
-            row.setProperty("selected", "true" if row.char_id == char_id else "false")
-            row.style().unpolish(row)
-            row.style().polish(row)
+        for card in self._rows:
+            card.set_selected(card.char_id == char_id)
 
     def set_roster(self, records, selected_id):
         self.records = records
         self.selected_id = selected_id
         self.rebuild()
 
-    def open_element(self, element):
-        """Highlight the selected character and scroll their column to them."""
+    def open_element(self, _element):
+        """Highlight the selected character and bring them into view."""
         self.mark_selected(self.selected_id)
-        for row in self.findChildren(CharRow):
-            if row.char_id == self.selected_id and element in self.scrolls:
-                self.scrolls[element].ensureWidgetVisible(row, 0, 0)
+        for card in self._rows:
+            if card.char_id == self.selected_id:
+                self.lanes[card.element].strip.show_card(card)
 
     def rebuild(self):
-        self.hovered.emit(None)  # rows being replaced won't send their own leave event
-        for element, rows in self.lists.items():
-            clear_layout(rows)
+        for card in self._rows:
+            card.hide()
+            card.deleteLater()
+        self._rows = []
+        ranking = sorted((r for r in self.records if r["best_dps"]), key=lambda r: -r["best_dps"])
+        rank = {r["char_id"]: n for n, r in enumerate(ranking, 1)}
+        top = ranking[0]["best_dps"] if ranking else 1
+        for element, lane in self.lanes.items():
             # highest DPS (in the chosen mode) first; characters with no data after them, by name
             mine = sorted((r for r in self.records if r["element"] == element), key=lambda r: r["name"])
             mine.sort(key=lambda r: r["best_dps"] or 0, reverse=True)
+            lane.strip.cards = []
+            lane.show_best(self.index.characters.get(mine[0]["char_id"]) if mine and self.index else None)
             for record in mine:
                 info = self.index.characters.get(record["char_id"]) if self.index else None
-                row = CharRow(record, info.icon if info else None, record["char_id"] == self.selected_id)
-                row.hovered.connect(self.hovered)
-                row.picked.connect(self.picked)
-                row.open_log.connect(self.open_log)
-                row.remove_requested.connect(self.remove_requested)
-                rows.addWidget(row)
-            add = QPushButton(self._add_text())
-            add.setObjectName("AddRow")
-            add.setCursor(Qt.PointingHandCursor)
-            add.setMinimumHeight(30)
-            add.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)  # the column sets its width, not the label
-            add.setToolTip(f"Add a {gamedata.pretty(element)} character to your Record Book")
-            add.clicked.connect(lambda _=False, e=element: self.add_requested.emit(e))
-            rows.addWidget(add)
-            rows.addStretch()
-        QTimer.singleShot(0, self._fit)  # measured once the new rows have their styles
-
-    def showEvent(self, event):
-        super().showEvent(event)
+                card = CharCard(record, info.icon if info else None, record["char_id"] == self.selected_id,
+                                rank.get(record["char_id"], 0), (record["best_dps"] or 0) / top, lane.strip)
+                card.hovered.connect(self.hovered)
+                card.picked.connect(self.picked)
+                card.open_log.connect(self.open_log)
+                card.remove_requested.connect(self.remove_requested)
+                card.show()
+                lane.strip.cards.append(card)
+                self._rows.append(card)
+            lane.update()
+        # Tab goes along each lane and then to its +
+        last = None
+        for lane in self.lanes.values():
+            for widget in lane.strip.cards + [lane.add]:
+                if last is not None:
+                    QWidget.setTabOrder(last, widget)
+                last = widget
         self._fit()
-
-    def _fit(self):
-        """Every column the same height, room for MIN_ROWS to MAX_ROWS characters and the add button,
-        and the board no taller than that, so the art shows above it in a tall window."""
-        rows = self.findChildren(CharRow)
-        adds = self.findChildren(QPushButton, "AddRow")
-        if not adds:
-            return
-        row_height = max((r.sizeHint().height() for r in rows), default=44)
-        add_height = adds[0].sizeHint().height()
-        spacing = 3
-        rows_high = lambda n: row_height * n + (add_height + spacing * n)
-        for scroll in self.scrolls.values():
-            scroll.setMinimumHeight(rows_high(self.MIN_ROWS))
-            scroll.setMaximumHeight(rows_high(self.MAX_ROWS))
-        column = self._column.layout()
-        margins = column.contentsMargins()
-        column_chrome = margins.top() + margins.bottom() + sum(
-            column.itemAt(i).sizeHint().height() + column.spacing() for i in range(2))  # symbol and name
-        outer = self.layout()
-        self.setMaximumHeight(outer.contentsMargins().top() + outer.contentsMargins().bottom()
-                              + column_chrome + rows_high(self.MAX_ROWS) + 2)
-        self.fitted.emit()
-
-
-def _draw_at(painter, x, y, pixmap):
-    """Draw a pixmap at a fractional position, filtered smoothly (not snapped to the nearest pixel)."""
-    size = pixmap.deviceIndependentSize()
-    painter.drawPixmap(QRectF(x, y, size.width(), size.height()), pixmap, QRectF(pixmap.rect()))
-
-
-def _gaussian_blur(pixmap, radius):
-    """A heavy Gaussian blur of a picture (worked out at a quarter size, so it's quick, then scaled back up:
-    a blur that wide has no fine detail to lose). Returns (blurred, margin): the blurred picture is bigger
-    by margin on every side, where the blur fades out; draw it that far up and to the left."""
-    from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene
-
-    step = 4
-    small = pixmap.scaled(max(1, pixmap.width() // step), max(1, pixmap.height() // step),
-                          Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    pad = radius // step * 2  # room around it, so the edges fade out instead of being cut
-    scene = QGraphicsScene()
-    item = QGraphicsPixmapItem(small)
-    effect = QGraphicsBlurEffect()
-    effect.setBlurRadius(radius / step)
-    effect.setBlurHints(QGraphicsBlurEffect.QualityHint)
-    item.setGraphicsEffect(effect)
-    scene.addItem(item)
-    out = QImage(small.width() + 2 * pad, small.height() + 2 * pad, QImage.Format_ARGB32_Premultiplied)
-    out.fill(Qt.transparent)
-    painter = QPainter(out)
-    scene.render(painter, QRectF(0, 0, out.width(), out.height()),
-                 QRectF(-pad, -pad, out.width(), out.height()))
-    painter.end()
-    # feather the edges: splash art with a solid background would otherwise show its rectangle
-    feather = max(4, min(out.width(), out.height()) // 4)
-    painter = QPainter(out)
-    painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-    w_, h_ = out.width(), out.height()
-    for start, end, rect in (((0, 0), (feather, 0), QRectF(0, 0, feather, h_)),
-                             ((w_, 0), (w_ - feather, 0), QRectF(w_ - feather, 0, feather, h_)),
-                             ((0, 0), (0, feather), QRectF(0, 0, w_, feather)),
-                             ((0, h_), (0, h_ - feather), QRectF(0, h_ - feather, w_, feather))):
-        fade = QLinearGradient(*start, *end)
-        fade.setColorAt(0, QColor(0, 0, 0, 0))
-        fade.setColorAt(1, QColor(0, 0, 0, 255))
-        painter.fillRect(rect, fade)
-    painter.end()
-    big = QPixmap.fromImage(out).scaled((small.width() + 2 * pad) * step, (small.height() + 2 * pad) * step,
-                                        Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    return big, pad * step
 
 
 # ---------- the page ----------
-class DpsLogPage(QWidget):
+class SidePanel(Stage):
+    """The selected character in front of their namecard, which turns into their element's colour behind the words."""
+
+    def __init__(self):
+        super().__init__()
+        self.free = QWidget()  # the room left for the art, over the words
+
+    def placing(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        free = self.free.height()
+        zoom = max(0.55, min(1.35 * free, 1.35 * w) / h)
+        # (the art goes on faintly behind the name, and is gone before the picture's lower edge)
+        down = (0, 0), *eased(0.42 * free / h, min(0.99, (free + 190) / h)), (1, 255)
+        melt = 0.55 * free / h, (free + 130) / h
+        return (round(zoom, 3), 0.5, 0.03, None, None, tuple((round(at, 3), alpha) for at, alpha in down),
+                tuple(round(at, 3) for at in melt))
+
+
+class DpsLogPage(Ground, QWidget):
     visited = Signal(str)
     message = Signal(str)
+    done = Signal(str)  # something that worked
+    undoable = Signal(str, object)  # something was taken away, and what puts it back
+    restored = Signal(str)  # a removed character is back
     roster_changed = Signal()
     removed = Signal(str)
     open_log = Signal(str)  # the character log page for a logged character
@@ -323,438 +427,210 @@ class DpsLogPage(QWidget):
         self.store = store
         self.index = None
         self.selected_id = None
-        self.hover_id = None
-        self.draft = None  # dict while adding a character, shaped like a stored record
         self._titles = {}
-        self._art = None
-        self._art_url = None
-        self._art_element = None
-        self._layers = []  # the art on screen: the current one, and any sliding out
-        self._art_cache = {}
-        self._hover_timer = QTimer(self, singleShot=True, interval=HOVER_CLEAR_DELAY_MS)
-        self._hover_timer.timeout.connect(lambda: self._set_hover(None))
-        # the backdrop's fog and stars move: redrawn this often while the page is on screen
-        self._started = time.monotonic()
-        self._frame_timer = QTimer(self, interval=BACKDROP_FRAME_MS)
-        self._frame_timer.timeout.connect(self._next_frame)
+        self._portrait, self._gear = 46, True
 
-        self.card = self._build_card()
         self.selector = ElementBoard(store.get_setting("home_dps_mode", "abyss"))
-        self.selector.fitted.connect(self._fit_card)
         self.selector.mode_changed.connect(self._dps_mode_changed)
         self.selector.hovered.connect(self._on_hover)
-        self.selector.picked.connect(self._on_pick)
+        self.selector.picked.connect(self.select)
         self.selector.open_log.connect(self._open_log_for)
         self.selector.add_requested.connect(self._on_add)
         self.selector.remove_requested.connect(self._on_remove)
 
-        # the character card (top left) and the DPS mode (top right) over the art, the element board along the bottom
-        v = QVBoxLayout(self)
-        v.setContentsMargins(32, 20, 32, 20)
-        v.setSpacing(20)
-        row = QHBoxLayout()
-        row.setSpacing(32)
-        row.addWidget(self.card, 0, Qt.AlignTop)
-        row.addStretch()
-        # which DPS the card and the columns show: one button that cycles through the modes
-        self.mode_button = QPushButton()
-        self.mode_button.setObjectName("ModeCycle")
-        self.mode_button.setCursor(Qt.PointingHandCursor)
-        self.mode_button.setToolTip("toggle DPS numbers to the run")
-        self.mode_button.clicked.connect(self._cycle_mode)
-        row.addWidget(self.mode_button, 0, Qt.AlignTop)
+        v = look.vbox(self, (24, 6, 24, 20), 12)
+        top = look.hbox(spacing=14)
+        self.counts = label()
+        self.mode_box = Combo()
+        for key, name in DPS_MODES:
+            self.mode_box.addItem(f"DPS mode: {name}", key)
+        self.mode_box.setToolTip("Which runs the DPS here and on Home comes from")
+        self.mode_box.activated.connect(lambda n: self.set_mode(self.mode_box.itemData(n)))
+        top.addWidget(label("DPS Log", "LkHeading"))
+        top.addWidget(self.counts)
+        top.addStretch()
+        top.addWidget(self.mode_box)
+        v.addLayout(top)
+        row = look.hbox(spacing=16)
+        row.addWidget(self.selector, 1)
+        row.addWidget(self._build_panel())
+        v.addLayout(row, 1)
         self._show_mode()
-        v.addLayout(row)
-        # the board grows first (up to MAX_ROWS characters a column), what's left shows the art above it
-        v.addStretch(1)
-        self.selector.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
-        v.addWidget(self.selector, 20)
-
         self.reload_roster()
         self.refresh_card()
 
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        look.draw_ground(self, p, event.rect())
+        self.draw_shadows(p, event.rect())
+        p.end()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._fit_card()
+        look.ground_resized(self)
+        width = self.width()
+        self.panel.setFixedWidth(PANEL_NARROW if width < 1080 else PANEL_WIDE if width >= 1600 else PANEL_WIDTH)
+        portrait = 38 if self.height() < SHORT_PAGE else 58 if self.height() >= 980 else 46
+        gear = self.panel.width() >= GEAR_WIDTH
+        if (portrait, gear) != (self._portrait, self._gear):
+            self._portrait, self._gear = portrait, gear
+            self._size_team()
+            if self._shown():
+                self.refresh_card()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._frame_timer.start()
-
-    def hideEvent(self, event):
-        super().hideEvent(event)
-        self._frame_timer.stop()
-
-    def _next_frame(self):
-        if not self.window().isMinimized():
-            self.update()
-
-    def _fit_card(self):
-        """The card drops to just the name when the page would be too cramped for all of it."""
-        margins = self.layout().contentsMargins()
-        board = self.selector.minimumSizeHint().height()
-        room = self.height() - margins.top() - margins.bottom() - self.layout().spacing() - board
-        self._set_compact(self._card_height(False) > room)
-
-    # ----- card (left side) -----
-    def _build_card(self):
-        """Element, name and title; then the best logged team and the average DPS. Always the same size
-        (whatever is logged), and just the name part when the window is too small for the rest."""
-        card = QFrame()
-        card.setObjectName("Card")
-        card.setFixedWidth(380)
-        outer = QVBoxLayout(card)
-        outer.setContentsMargins(24, 22, 24, 20)
-
-        self.hint = QLabel("Hover over a character in the element columns below,\nor add your first character.")
-        self.hint.setStyleSheet("color: rgba(255,255,255,0.55);")
+    # ----- the selected character -----
+    def _build_panel(self):
+        self.panel = SidePanel()
+        outer = look.vbox(self.panel, 0, 0)
+        self.hint = label("Add your first character with a + in their element's lane, and their DPS and best team show "
+                          "here.", "LkTitle")
         self.hint.setWordWrap(True)
-        outer.addWidget(self.hint)
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setContentsMargins(24, 24, 24, 24)
+        outer.addWidget(self.hint, 1)
+        self.panel.free.setMinimumHeight(110)
+        outer.addWidget(self.panel.free, 1)
 
-        self.content = QWidget()
-        v = QVBoxLayout(self.content)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(14)
-
-        # element symbol, name and title
-        name_row = QHBoxLayout()
-        self.element_icon = RemoteIcon(42)
-        names = QVBoxLayout()
-        names.setSpacing(0)
-        self.name_label = QLabel()
-        self.name_label.setObjectName("CharName")
-        self.title_label = QLabel()
-        self.title_label.setObjectName("CharTitle")
-        names.addWidget(self.name_label)
-        names.addWidget(self.title_label)
-        name_row.addWidget(self.element_icon, 0, Qt.AlignVCenter)
-        name_row.addLayout(names, 1)
-        v.addLayout(name_row)
-
-        # the rest, hidden when the window is cramped
         self.details = QWidget()
-        d = QVBoxLayout(self.details)
-        d.setContentsMargins(0, 0, 0, 0)
-        d.setSpacing(14)
-        # the team from the highest-DPS run (the three teammates), then that DPS (both from the character log);
-        # the team area keeps its size with fewer (or no) teammates logged
-        d.addWidget(_field_label("BEST LOGGED TEAM"))
-        team_area = QWidget()
-        team_area.setFixedHeight(TEAM_AREA)
-        t = QVBoxLayout(team_area)
-        t.setContentsMargins(0, 0, 0, 0)
-        self.team_row = QHBoxLayout()
-        self.team_row.setSpacing(6)
-        self.team_widget = QWidget()
-        self.team_widget.setLayout(self.team_row)
-        t.addWidget(self.team_widget)
-        self.team_empty = QLabel("No runs logged yet")
-        self.team_empty.setStyleSheet("color: rgba(255,255,255,0.55);")
-        t.addWidget(self.team_empty)
-        t.addStretch()
-        d.addWidget(team_area)
-        d.addWidget(_field_label("AVERAGE DPS"))
-        self.dps_button = QLabel("0 DPS")
-        self.dps_button.setObjectName("Dps")
-        self.dps_button.setToolTip("The highest average DPS logged for this character")
-        dps_row = QHBoxLayout()
-        dps_row.addWidget(self.dps_button, 1)
+        d = look.vbox(self.details, (16, 0, 16, 16), 0)
+        tags = look.hbox(spacing=12)
+        self.rank, self.build = label("", "LkTag"), Elided("", "LkBannerText")
+        tags.addWidget(self.rank)
+        tags.addWidget(self.build, 1)
+        d.addLayout(tags)
+        d.addSpacing(5)
+        # name and DPS on one line, title and damage under them: in the same places whatever the name or the window
+        self.top_line = NameAndNumber()
+        d.addWidget(self.top_line)
+        self.title_label, self.damage = Elided("", "LkStrong"), label("", "LkBannerText")
+        line = look.hbox(spacing=10)
+        line.addWidget(self.title_label, 1)
+        line.addWidget(self.damage)
+        d.addLayout(line)
+        d.addSpacing(11)
+        head = look.hbox(spacing=10)
+        self.team_name = Elided("", "LkBannerText")
+        self.team_name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        head.addWidget(label("Best logged team", "LkTitle"))
+        head.addWidget(self.team_name, 1)
+        d.addLayout(head)
+        d.addSpacing(7)
+        self.team = QWidget()  # (room for three however many there are, so the page never shifts)
+        self.team_rows = look.vbox(self.team, 0)
+        d.addWidget(self.team)
+        d.addSpacing(11)
+        buttons = look.hbox(spacing=12)
         self.edit_button = QPushButton("Edit build")
-        self.edit_button.setCursor(Qt.PointingHandCursor)
+        self.edit_button.setObjectName("LkRaised")
         self.edit_button.setToolTip("Change this character's weapon, artifacts, constellation and talents")
         self.edit_button.clicked.connect(self._open_build)
-        dps_row.addWidget(self.edit_button, 0, Qt.AlignBottom)
-        d.addLayout(dps_row)
-        v.addWidget(self.details)
+        self.log_button = QPushButton("Open log")
+        self.log_button.setObjectName("LkGlass")
+        self.log_button.setToolTip("Every run you've logged for this character")
+        self.log_button.clicked.connect(lambda: self._open_log_for(self.selected_id))
+        for button in (self.edit_button, self.log_button):
+            button.setCursor(Qt.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            buttons.addWidget(button, 1)
+        d.addLayout(buttons)
+        outer.addWidget(self.details)
+        self.panel.setFixedWidth(PANEL_WIDTH)
+        self._size_team()
+        return self.panel
 
-        outer.addWidget(self.content)
-        outer.addStretch()
-        return card
-
-    def _set_compact(self, compact):
-        """Just the element, name and title (for a window too small for the whole card)."""
-        if compact != self.details.isHidden():
-            self.details.setVisible(not compact)
-        # the card is a fixed size in each mode: the hint or a character, any number of teammates
-        self.card.setFixedHeight(self._card_height(compact))
-
-    def _card_height(self, compact):
-        margins = self.card.layout().contentsMargins()
-        name = self.content.layout().itemAt(0).sizeHint().height()
-        full = name if compact else name + self.content.layout().spacing() + self.details.sizeHint().height()
-        return margins.top() + margins.bottom() + full
+    def _size_team(self):
+        small = self._portrait < 46
+        gap = 4 if small else 8
+        self._row = self._portrait + 16
+        self.team_rows.setSpacing(gap)
+        self.team.setFixedHeight(3 * self._row + 2 * gap)
 
     def _shown(self):
-        """The record the card is showing: the hovered, else the selected character."""
-        char_id = self.hover_id or self.selected_id
-        if not char_id:
-            return None
-        record = self.store.character(char_id)
-        return record
-
-    def _editable(self):
-        return self.selected_id and self.hover_id in (None, self.selected_id)
+        return self.store.character(self.selected_id) if self.selected_id else None
 
     def refresh_card(self):
         record = self._shown()
+        self.hint.setVisible(record is None)
+        self.panel.free.setVisible(record is not None)
+        self.details.setVisible(record is not None)
         if record is None:
-            self.hint.show()
-            self.content.hide()
-            self._set_art(None)
+            self.panel.show_character(None)
             return
-        self.hint.hide()
-        self.content.show()
-        char_id = record["char_id"]
-        info = self.index.characters.get(char_id) if self.index else None
-
-        self.element_icon.set_url(gamedata.element_icon_url(record["element"]))
-        self.name_label.setText(record["name"])
+        char_id, mode = record["char_id"], self.selector.mode
+        info = gamedata.find_character(self.index, char_id)
+        ranking = sorted((r for r in self.selector.records if r["best_dps"]), key=lambda r: -r["best_dps"])
+        place = next((n for n, r in enumerate(ranking, 1) if r["char_id"] == char_id), 0)
+        self.rank.setVisible(bool(place))
+        self.rank.setText(f"Rank {place} of {len(ranking)}")
+        self.rank.setToolTip(f"By {dict(DPS_MODES)[mode]} DPS, among your logged characters")
+        talents = re.sub(r"<[^>]+>", "", talents_text(char_id, record.get("constellation"),
+                                                      [record.get(f"talent{i}") for i in (1, 2, 3)], " / "))
+        self.build.set_full(f"C{record.get('constellation') or 0}, " + ("talents " if self._gear else "") + talents)
+        color = look.ink(record["element"])
+        self.title_label.setStyleSheet(f"color: {color}; /* fixed */")
         self._show_title(char_id)
+        best = self.store.best_dps(char_id, mode)
+        runs = sum(1 for r in self.store.runs(char_id) if r["mode"] == mode and r["dps"])
+        self.top_line.set_values(record["name"], f"{best:,.0f}" if best else "No data", quiet=not best)
+        self.top_line.setToolTip("Average DPS" + (f", the best of {runs} runs" if runs > 1 else "") if best else "")
+        self._show_team(char_id, best)
+        self.panel.show_character(info, animate=self.isVisible())
 
-        # DPS and team follow the element board's Spiral Abyss / Stygian toggle
-        best = self.store.best_dps(char_id, self.selector.mode)
-        self.dps_button.setText(f"~{best:,.0f} DPS" if best else "No runs logged yet")
-        self.dps_button.setProperty("empty", "false" if best else "true")
-        self.dps_button.style().unpolish(self.dps_button)
-        self.dps_button.style().polish(self.dps_button)
-        self._show_team(char_id)
-        self.edit_button.setVisible(bool(self._editable()))
-
-        if info:
-            self._set_art(info.splash, info.icon, info.element)
-
-    def _show_team(self, char_id):
+    def _show_team(self, char_id, best):
         """The teammates from the character's highest-DPS run: portrait, name, weapon and artifact set."""
-        clear_layout(self.team_row)
-        run_id = self.store.best_run_id(char_id, self.selector.mode) if char_id else None
+        clear_layout(self.team_rows)
+        run_id = self.store.best_run_id(char_id, self.selector.mode)
         run = self.store.run(run_id) if run_id else None
-        team = ((run or {}).get("team") or [])[1:]  # the first member is the character themself
+        damage = (run or {}).get("damage")
+        text = f"{damage / 1e6:.2f}M over {damage / best:.0f}s" if damage and best else ""
+        self.damage.setText(text)
+        self.team_name.set_full((run or {}).get("team_name") or "")
         shown = 0
-        for member in team:
-            info = self._character(member["char_id"])
-            if info is None:
-                continue
-            self.team_row.addWidget(self._team_cell(member, info), 1)
-            shown += 1
-        self.team_widget.setVisible(bool(shown))
-        self.team_empty.setText("No teammates logged" if run else "No runs logged yet")
-        self.team_empty.setVisible(not shown)
+        for member in ((run or {}).get("team") or [])[1:]:  # the first member is the character themself
+            info = gamedata.find_character(self.index, member.get("char_id"))
+            if info is not None:
+                self.team_rows.addWidget(self._mate(member, info))
+                shown += 1
+        if not shown:
+            self.team_rows.addWidget(label("No teammates logged" if run else "No runs logged yet"))
+        self.team_rows.addStretch()
 
-    def _character(self, char_id):
-        if not self.index:
-            return None
-        info = self.index.characters.get(char_id) or self.index.characters.get(str(char_id))
-        if info is None and str(char_id).isdigit():
-            info = self.index.characters.get(int(char_id))
-        return info
-
-    def _team_cell(self, member, info):
-        size = TEAM_CARD
-        cell = QWidget()
-        col = QVBoxLayout(cell)
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(3)
-        pic = QLabel()
-        pic.setFixedSize(size, size)
-        pic.setToolTip(f"{info.name}  C{member.get('constellation') or 0}")
-
-        def with_element(element_pm, pic=pic, info=info):
-            def with_icon(pm):
-                card = card_pixmap(pm, element_pm, info.rarity, size)
-                card.setDevicePixelRatio(2)
-                pic.setPixmap(card)
-
-            gamedata.load_pixmap(info.icon, with_icon)
-
-        gamedata.load_pixmap(gamedata.element_icon_url(info.element), with_element)
-        col.addWidget(pic, 0, Qt.AlignHCenter)
-
-        # weapon and artifact set side by side under the portrait
-        gear = QHBoxLayout()
-        gear.setSpacing(4)
-        weapon = self.index.weapons.get(member.get("weapon_id")) if member.get("weapon_id") else None
-        sets = [self.index.artifacts.get(member.get(k)) for k in ("artifact1", "artifact2") if member.get(k)]
-        sets = [a for a in sets if a]
-        gear.addWidget(self._gear_icon(weapon.icon if weapon else None, weapon.rarity if weapon else 1,
-                                       f"{weapon.name}  R{member.get('refinement') or 1}" if weapon else "No weapon logged",
-                                       "Weapon"))
-        gear.addWidget(self._gear_icon(sets[0].icon if sets else None, max((a.rarity for a in sets), default=1),
-                                       "  +  ".join(a.name for a in sets) if sets else "No artifacts logged",
-                                       "Artifact"))
-        col.addLayout(gear)
-
-        name = QLabel()
-        name.setFixedWidth(size + 6)
-        name.setText(name.fontMetrics().elidedText(info.name, Qt.ElideRight, size + 6))
-        name.setAlignment(Qt.AlignHCenter)
-        name.setStyleSheet("font-size: 8.5pt; color: #d6d9df;")
-        col.addWidget(name, 0, Qt.AlignHCenter)
-        return cell
-
-    def _gear_icon(self, url, rarity, tooltip, placeholder):
-        size = (TEAM_CARD - 4) // 2
-        icon = QLabel()
-        icon.setObjectName("GearIcon")
-        icon.setFixedSize(size, size)
-        icon.setAlignment(Qt.AlignCenter)
-        icon.setToolTip(tooltip)
-        if url:
-            def loaded(pm, icon=icon):
-                card = card_pixmap(pm, None, rarity, size)
-                card.setDevicePixelRatio(2)
-                icon.setPixmap(card)
-
-            gamedata.load_pixmap(url, loaded)
-        else:
-            icon.setText(placeholder[0])
-        return icon
+    def _mate(self, member, info):
+        row = DeepFrame()
+        row.setFixedHeight(self._row)
+        h = look.hbox(row, ((self._row - self._portrait) // 2, 0, 9, 0), 10)
+        h.addWidget(Picture(info.icon, self._portrait, 12))
+        weapon, sets = gamedata.gear(self.index, member)
+        text = look.vbox(spacing=0)
+        text.addStretch()
+        text.addWidget(Elided(f"{info.name}, C{member.get('constellation') or 0}", "LkStrong"))
+        text.addWidget(Elided(f"{weapon.name} R{member.get('refinement') or 1}" if weapon else "No weapon logged"))
+        text.addWidget(Elided(("4p " if len(sets) == 1 else "") + " + ".join(a.name for a in sets) if sets
+                              else "No artifacts logged"))
+        text.addStretch()
+        h.addLayout(text, 1)
+        if self._gear:
+            pictures = look.hbox(spacing=5)
+            for item in ([weapon] if weapon else []) + sets[:1]:
+                picture = Picture(item.icon, 30, 9, look.RARITY.get(item.rarity), whole=True)
+                picture.setToolTip(item.name)
+                pictures.addWidget(picture)
+            h.addLayout(pictures)
+        return row
 
     def _show_title(self, char_id):
         if char_id in self._titles:
-            self.title_label.setText(self._titles[char_id])
+            self.title_label.set_full(self._titles[char_id])
             return
-        self.title_label.setText("")
+        self.title_label.set_full("")
 
         def done(title, error):
             self._titles[char_id] = title or ""
-            shown = self._shown()
-            if shown and shown["char_id"] == char_id:
-                self.title_label.setText(self._titles[char_id])
+            if self.selected_id == char_id:
+                self.title_label.set_full(self._titles[char_id])
 
         gamedata.run_async(lambda: gamedata.clean(gamedata.fetch_character_detail(char_id).info.title), done)
-
-    # ----- layer 1: character art -----
-    # A new character's art slides in from the left to the middle, then keeps drifting right, slowly, for
-    # ART_DRIFT more, with a faint glow of their element; the art it replaces slides out to the right. It's
-    # shown as it is (no dimming).
-    def _set_art(self, url, fallback=None, element=None):
-        if url == self._art_url:
-            return
-        self._art_url = url
-        self._art_element = element
-        if not url:
-            self._art_out()
-            self._art = None
-            return
-        gamedata.load_pixmap(url, lambda pm, url=url: self._art_loaded(url, pm), fallback=fallback)
-
-    def _art_loaded(self, url, pm):
-        if url != self._art_url or pm is None:
-            return
-        self._art_out()
-        self._art = pm
-        layer = {"pm": pm, "x": -ART_ENTER_FROM, "alpha": 0.0, "glow": 0.0, "element": self._art_element}
-        self._layers.append(layer)
-
-        def moved(value, layer=layer):
-            layer["x"] = value
-            layer["alpha"] = min(1.0, max(0.0, (value + ART_ENTER_FROM) / ART_ENTER_FROM))  # fades in on the way
-            self.update()
-
-        enter = QVariantAnimation(self, startValue=-ART_ENTER_FROM, endValue=0.0, duration=ART_ENTER_MS)
-        enter.setEasingCurve(QEasingCurve.OutCubic)
-        enter.valueChanged.connect(moved)
-        drift = QVariantAnimation(self, startValue=0.0, endValue=ART_DRIFT, duration=ART_DRIFT_MS)
-        drift.setEasingCurve(QEasingCurve.OutSine)
-        drift.valueChanged.connect(moved)
-        # in the middle: a faint glow of the character's element fades in behind the art
-        glow = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=GLOW_MS)
-
-        def glowing(value, layer=layer):
-            layer["glow"] = value
-            self.update()
-
-        glow.valueChanged.connect(glowing)
-        enter.finished.connect(lambda: layer.get("leaving") or glow.start())
-        layer["glow_anim"] = glow
-        # then it breathes: slowly dimmer and back, for as long as the art is up
-        breathe = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=GLOW_BREATH_MS)
-        breathe.setLoopCount(-1)
-        breathe.valueChanged.connect(
-            lambda t, layer=layer: glowing(1 - GLOW_BREATH_DEPTH * (1 - math.cos(2 * math.pi * t)) / 2, layer))
-        glow.finished.connect(lambda: layer.get("leaving") or breathe.start())
-        layer["breathe_anim"] = breathe
-        layer["anim"] = QSequentialAnimationGroup(self)
-        layer["anim"].addAnimation(enter)
-        layer["anim"].addAnimation(drift)
-        layer["anim"].start()
-
-    def _art_out(self):
-        """Every art on screen slides out to the right from where it is (and is dropped once gone)."""
-        for layer in [l for l in self._layers if not l.get("leaving")]:
-            layer["leaving"] = True
-            layer["anim"].stop()
-            layer["glow_anim"].stop()
-            layer["breathe_anim"].stop()
-
-            def moved(value, layer=layer):
-                layer["x"] = value
-                self.update()
-
-            leave = QVariantAnimation(self, startValue=layer["x"], endValue=ART_LEAVE_TO, duration=ART_LEAVE_MS)
-            leave.setEasingCurve(QEasingCurve.InCubic)
-            leave.valueChanged.connect(moved)
-            leave.finished.connect(lambda layer=layer: self._layers.remove(layer) if layer in self._layers else None)
-            layer["anim"] = leave
-            leave.start()
-
-    def _art_images(self, pm):
-        """The art scaled for the page, and a blurred copy of it (cached for the current size)."""
-        key = (pm.cacheKey(), self.width(), self.height())  # -> sharp, blurred, its margin, {element: glow}
-        cached = self._art_cache.get(key)
-        if cached is None:
-            # ART_SCALE of the size that fills the page
-            fill = pm.size().scaled(self.size(), Qt.KeepAspectRatioByExpanding)
-            # at the screen's own resolution, so the slow drift between pixels stays crisp
-            ratio = self.devicePixelRatioF()
-            sharp = pm.scaled(fill * ART_SCALE * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            sharp.setDevicePixelRatio(ratio)
-            blurred, margin = _gaussian_blur(pm.scaled(fill * ART_SCALE, Qt.KeepAspectRatio, Qt.SmoothTransformation),
-                                             BLUR_RADIUS)
-            cached = (sharp, blurred, margin, {})
-            if len(self._art_cache) > 12:
-                self._art_cache.clear()
-            self._art_cache[key] = cached
-        return cached
-
-    def _glow_image(self, cached, element):
-        glows = cached[3]
-        if element not in glows:
-            glow = QPixmap(cached[1].size())
-            glow.fill(Qt.transparent)
-            painter = QPainter(glow)
-            painter.drawPixmap(0, 0, cached[1])
-            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-            painter.fillRect(glow.rect(), QColor(gamedata.ELEMENT_COLORS.get(element, "#ffffff")))
-            painter.end()
-            glows[element] = glow
-        return glows[element]
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        # the backdrop: a moving starry haze in the theme's colour, like the game's character screen (made once per size)
-        key = (self.width(), self.height(), theme.accent_hex())
-        if getattr(self, "_backdrop_key", None) != key:
-            self._backdrop_key = key
-            self._backdrop = Nebula(self.width(), self.height(), theme.accent_hex(), self.devicePixelRatioF())
-        self._backdrop.paint(p, time.monotonic() - self._started)
-        if self._layers:
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            for layer in self._layers:
-                cached = self._art_images(layer["pm"])
-                sharp, _blurred, margin = cached[:3]
-                size = sharp.deviceIndependentSize()
-                # fractional positions (drawn smoothly between pixels): whole pixels made the slow drift step
-                x = (self.width() - size.width()) / 2 + layer["x"] * self.width()
-                y = (self.height() - size.height()) / 2
-                strength = layer.get("alpha", 1.0)
-                if layer.get("glow") and layer.get("element"):
-                    p.setOpacity(GLOW_STRENGTH * layer["glow"] * strength)
-                    _draw_at(p, x - margin, y - margin, self._glow_image(cached, layer["element"]))
-                p.setOpacity(strength)
-                _draw_at(p, x, y, sharp)
-            p.setOpacity(1)
-        p.end()
 
     # ----- roster / selection -----
     def set_index(self, index):
@@ -762,41 +638,41 @@ class DpsLogPage(QWidget):
         self.selector.index = index
         self.reload_roster()
         self.refresh_card()
-        if not self.selected_id and not self.draft:
+        if not self.selected_id:
             self._select_on_launch()
         for record in self.store.characters():  # warm the art cache so hovering is instant
             info = index.characters.get(record["char_id"])
             if info:
-                gamedata.load_pixmap(info.splash, lambda pm: None, fallback=info.icon)
+                gamedata.load_pixmap(info.splash, lambda pm: None, fallback=info.icon, bulk=True)
+                gamedata.load_pixmap(namecard_url(info), lambda pm: None, bulk=True)
 
     def reload_roster(self):
         records = self.store.characters()
-        for r in records:  # the right panel shows (and sorts by) the chosen mode's DPS
-            r["best_dps"] = self.store.best_dps(r["char_id"], self.selector.mode)
+        best = self.store.best_of_everyone(self.selector.mode)
+        for r in records:  # the lanes show (and sort by) the chosen mode's DPS
+            r["best_dps"] = best[r["char_id"]]
         self.selector.set_roster(records, self.selected_id)
+        n, runs = len(records), len(self.store.all_runs())
+        self.counts.setText(f"{n} character{'' if n == 1 else 's'}, {runs} run{'' if runs == 1 else 's'} logged")
 
-    def _cycle_mode(self):
-        keys = [key for key, _ in DPS_MODES]
-        self.selector.set_mode(keys[(keys.index(self.selector.mode) + 1) % len(keys)])
-        self._show_mode()
+    def set_mode(self, mode):
+        """Whose DPS to show: 'abyss', 'fearless' or 'dire' (Home follows)."""
+        self.selector.set_mode(mode)
 
     def _show_mode(self):
-        self.mode_button.setText(f"{dict(DPS_MODES)[self.selector.mode]}  \u21bb")
+        self.mode_box.setCurrentIndex(max(0, self.mode_box.findData(self.selector.mode)))
 
     def _dps_mode_changed(self, mode):
         self.store.set_setting("home_dps_mode", mode)
+        self._show_mode()
         self.reload_roster()
         self.refresh_card()
 
     def select(self, char_id):
-        if self.draft:
-            self.message.emit("Finish or cancel adding the current character first.")
-            return
         record = self.store.character(char_id)
         if not record:
             return
         self.selected_id = char_id
-        self.hover_id = None
         self.selector.selected_id = char_id
         self.selector.open_element(record["element"])
         self.visited.emit(char_id)
@@ -805,51 +681,53 @@ class DpsLogPage(QWidget):
     def _on_hover(self, char_id):
         """Hovering a character selects them (quietly: no 'recently visited' entry), and they stay
         on the card after the mouse moves away."""
-        if self.draft or char_id is None or char_id == self.selected_id:
+        if char_id is None or char_id == self.selected_id:
             return
         if not self.store.character(char_id):
             return
         self.selected_id = char_id
-        self.hover_id = None
         self.selector.selected_id = char_id
-        self.selector.mark_selected(char_id)  # restyle the rows in place: rebuilding would end the hover
+        self.selector.mark_selected(char_id)  # in place: rebuilding would end the hover
         self.refresh_card()
-
-    def _set_hover(self, char_id):
-        if char_id != self.hover_id:
-            self.hover_id = char_id
-            self.refresh_card()
-
-    def _on_pick(self, char_id):
-        self.select(char_id)
 
     def _on_remove(self, char_id):
         record = self.store.character(char_id)
         if not record:
             return
-        if not confirm(self, "Remove character", f"Remove {record['name']} and their DPS log from your Record Book?", "Remove"):
+        if not confirm(self, f"Remove {record['name']}?", "This takes them and their whole DPS log out of your Record Book. You can undo it right after, but not later.",
+                       "Remove"):
             return
-        self.store.delete_character(char_id)
+        taken, selected = self.store.delete_character(char_id), self.selected_id
+
+        def undo():
+            self.store.restore(taken)
+            self.reload_roster()
+            self.restored.emit(char_id)
+            self.roster_changed.emit()
+            if selected == char_id:
+                self.select(char_id)
+            else:
+                self.refresh_card()
+
         if self.selected_id == char_id:
             self.selected_id = None
-        self.hover_id = None
         self.reload_roster()
         self.refresh_card()
         self.roster_changed.emit()
         self.removed.emit(char_id)
-        self.message.emit(f"Removed {record['name']}")
+        runs = sum(table == "runs" for table, _row in taken)
+        self.undoable.emit(f"{record['name']} removed" + (f", with {runs} run{'' if runs == 1 else 's'}" if runs else ""), undo)
 
     # ----- adding a character -----
     def _on_add(self, element):
-        if self.draft:
-            self.message.emit("Finish or cancel adding the current character first.")
-            return
+        """Search for a character to log (element None: of any element)."""
         if not self.index:
             self.message.emit("Game data is still loading…")
             return
         logged = {r["char_id"] for r in self.store.characters()}
-        candidates = [c for c in self.index.characters.values() if c.element == element and c.id not in logged]
-        dialog = CharacterSearchDialog(candidates, element, self)
+        candidates = [c for c in self.index.characters.values() if element in (None, c.element) and c.id not in logged]
+        dialog = CharacterSearchDialog(candidates, element, self, None if element else "Log a character",
+                                       tip="Only characters you haven't logged yet")
         if dialog.exec() and dialog.chosen:
             self.start_add(dialog.chosen)
 
@@ -869,7 +747,7 @@ class DpsLogPage(QWidget):
         self.reload_roster()
         self.roster_changed.emit()
         self.select(char_id)
-        self.message.emit(f"Added {info.name} to your Record Book")
+        self.done.emit(f"Added {info.name} to your Record Book")
 
     def _open_build(self):
         """Edit the selected character's weapon, artifacts, constellation and talents in a popup."""
@@ -882,6 +760,14 @@ class DpsLogPage(QWidget):
             self.store.update_character(self.selected_id, **dialog.values)
             self.refresh_card()
             self.roster_changed.emit()
+
+    def place(self):
+        """How the page is left: for history.History."""
+        return None, {"selected": self.selected_id}
+
+    def go_to(self, _which, details):
+        if details["selected"] != self.selected_id and details["selected"]:
+            self.select(details["selected"])
 
     def _select_on_launch(self):
         """Open on a favourite character (Settings), else the most recently viewed one (else the first logged)."""
@@ -898,7 +784,7 @@ class DpsLogPage(QWidget):
         self.select(choice)
 
     def _open_log_for(self, char_id):
-        """From a name or portrait in the element selector (not while adding a character)."""
-        if not self.draft and self.store.character(char_id):
+        """From a card in the lanes, or the side panel's button."""
+        if char_id and self.store.character(char_id):
             self.open_log.emit(char_id)
 
